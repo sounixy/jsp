@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "OmeTv Tracker Bridge",
+  "version": "1.0.0",
+  "description": "Injection automatique du hook OmeTv Tracker sur ome.tv",
+  "content_scripts": [
+    {
+      "matches": [
+        "*://ome.tv/*",
+        "*://*.ome.tv/*"
+      ],
+      "js": [
+        "bridge.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "*://ome.tv/*",
+        "*://*.ome.tv/*"
+      ],
+      "js": [
+        "hook.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true
+    }
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ]
+}

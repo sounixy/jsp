@@ -1,0 +1,100 @@
+[
+ {
+  "id": 90000000,
+  "r": "^https?://([^/]+[.])?(1001tracklists[.]com)([:/?]|$)##div[class*=\"adngin\"].exNet:remove()",
+  "s": false,
+  "t": "adserver",
+  "a": false
+ },
+ {
+  "id": 90000001,
+  "r": "^https?://([^/]+[.])?(ac24[.]cz|filmvilag[.]me|ibb[.]co|igg-games[.]com|liderendeportes[.]com|serieskao[.]tv)([:/?]|$)##body > iframe[name]:not([class]):not([id]):not([src])[style*=\"none\"]:remove()",
+  "s": false,
+  "t": "adserver",
+  "a": false
+ },
+ {
+  "id": 90000002,
+  "r": "^https?://([^/]+[.])?(agf[.]nl|hortidaily[.]com)([:/?]|$)##input#block-ad-blockers:remove()",
+  "s": false,
+  "t": "adserver",
+  "a": false
+ },
+ {
+  "id": 90000003,
+  "r": "^https?://([^/]+[.])?(arkadium[.]com)([:/?]|$)##display-ad-component:remove()",
+  "s": false,
+  "t": "adserver",
+  "a": false
+ },
+ {
+  "id": 90000004,
+  "r": "^https?://([^/]+[.])?(bedfix[.]wurstclient[.]net)([:/?]|$)##ins[data-ad-client^=\"ca-pub-\"]:remove()",
+  "s": false,
+  "t": "adserver",
+  "a": false
+ },
+ {
+  "id": 90000005,
+  "r": "^https?://([^/]+[.])?(bing[.]com)([:/?]|$)##.b_restorableLink:remove()",
+  "s": false,
+  "t": "adserver",
+  "a": false
+ },
+ {
+  "id": 90000006,
+  "r": "^https?://([^/]+[.])?(codec[.]kyiv[.]ua)([:/?]|$)##style[id=\"mdpDeblocker-css\"]:remove()",
+  "s": false,
+  "t": "adserver",
+  "a": false
+ },
+ {
+  "id": 90000007,
+  "r": "^https?://([^/]+[.])?(imagefu[.]com)([:/?]|$)##link[id][href=\"https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js\"]:remove()",
+  "s": false,
+  "t": "adserver",
+  "a": false
+ },
+ {
+  "id": 90000008,
+  "r": "^https?://([^/]+[.])?(issuya[.]com|techfortravel[.]co[.]uk)([:/?]|$)##script[src$=\"/loader.min.js\"][onerror*=\"error-report.com\"]:remove()",
+  "s": false,
+  "t": "adserver",
+  "a": false
+ },
+ {
+  "id": 90000009,
+  "r": "^https?://([^/]+[.])?(letemsvetemapplem[.]eu|notebookcheck-cn[.]com|notebookcheck-hu[.]com|notebookcheck-ru[.]com|notebookcheck-tr[.]com|notebookcheck[.]biz|notebookcheck[.]com|notebookcheck[.]info|notebookcheck[.]it|notebookcheck[.]net|notebookcheck[.]nl|notebookcheck[.]org|notebookcheck[.]pl|notebookcheck[.]se|webdesignledger[.]com)([:/?]|$)##iframe[src^=\"https://report.error-report.com/modal\"]:remove()",
+  "s": false,
+  "t": "adserver",
+  "a": false
+ },
+ {
+  "id": 90000010,
+  "r": "^https?://([^/]+[.])?(megaup[.]net)([:/?]|$)##div[id*=\"ScriptRootC\"] > div[id*=\"PreloadC\"]:remove()",
+  "s": false,
+  "t": "adserver",
+  "a": false
+ },
+ {
+  "id": 90000011,
+  "r": "^https?://([^/]+[.])?(rephrase[.]info)([:/?]|$)##div[id^=\"adngin-incontent_\"]:remove()",
+  "s": false,
+  "t": "adserver",
+  "a": false
+ },
+ {
+  "id": 90000012,
+  "r": "^https?://([^/]+[.])?(sms-ol[.]com)([:/?]|$)###fuck_ad_blocker:remove()",
+  "s": false,
+  "t": "adserver",
+  "a": false
+ },
+ {
+  "id": 90000013,
+  "r": "^https?://([^/]+[.])?(trshow[.]info)([:/?]|$)##iframe[name]:not([class]):not([id]):not([src])[style^=\"display:\"]:remove()",
+  "s": false,
+  "t": "adserver",
+  "a": false
+ }
+]
