@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # OmeTv Tracker v1.0.0
 
 Outil OSINT / C-SINT autonome pour sessions OmeTV. Un seul `.exe`, aucune installation, aucune dépendance externe.
@@ -296,3 +297,7 @@ ometv_data\
 ```
 
 Rate limit ip-api : 45 requêtes/minute en gratuit. Le cache absorbe tout ; chaque IP n'est interrogée qu'une fois.
+=======
+# jsp
+dzq
+>>>>>>> 683cf88a25aff16bc47c9ccd5c5c0aaca12dd8be
