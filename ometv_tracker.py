@@ -283,6 +283,21 @@ def parse_sdp(sdp, origin="remote"):
     return out
 
 
+def sdp_signature(sdp):
+    """Signature du pair derriere un SDP : empreinte DTLS + ufrag ICE.
+
+    Deux descriptions successives avec des valeurs differentes = deux
+    personnes, meme si la page reutilise le meme RTCPeerConnection."""
+    if not sdp:
+        return None
+    fp = re.search(r"a=fingerprint:(\S+) (\S+)", sdp)
+    uf = re.search(r"a=ice-ufrag:(\S+)", sdp)
+    parts = [fp.group(2) if fp else "", uf.group(1) if uf else ""]
+    if not any(parts):
+        return None
+    return "|".join(parts)
+
+
 def session_fingerprint(candidates):
     """Empreinte stable par pair: retrouve la meme personne sur deux sessions."""
     peer = sorted({(c.get("address"), c.get("port")) for c in candidates
@@ -868,14 +883,13 @@ def run_recon():
 #  Surface d'authentification — ce qu'OmeTV accepte comme moyen de connexion
 # --------------------------------------------------------------------------- #
 
-AUTH_HOSTS = ["https://ome.tv", "https://www.ome.tv", "https://point-of-entry.com"]
+AUTH_OAUTH = {
+    "facebook": "https://api.ometv.chat/auth/facebook1",
+    "google": "https://api.ometv.chat/auth/google1",
+    "vk": "https://api.ometv.chat/auth/vkontakte",
+}
 
-AUTH_PATHS = [
-    "/api/auth/providers", "/api/auth/config", "/api/auth", "/api/login",
-    "/api/config", "/api/version", "/api/health", "/api/status",
-    "/api/user/me", "/api/users/me", "/api/profile", "/api/v1/config",
-    "/api/v1/auth/providers", "/health", "/status", "/robots.txt",
-]
+AUTH_HOSTS = ["https://ome.tv", "https://www.ome.tv", "https://point-of-entry.com"]
 
 AUTH_MARKERS = {
     "facebook": ("facebook", "fb-login", "fbconnect"),
@@ -890,6 +904,13 @@ AUTH_MARKERS = {
     "email": ("email", "mail", "password"),
     "phone": ("phone", "sms", "telephone"),
 }
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """On veut voir la redirection OAuth, pas la suivre."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
 
 
 def _http_probe(url, timeout=6):
@@ -911,20 +932,71 @@ def _http_probe(url, timeout=6):
         return {"status": None, "error": type(exc).__name__}
 
 
+def oauth_entry(provider, timeout=10):
+    """Ouvre la porte OAuth du provider et lit ce qu'elle demande.
+
+    Un 302 vers `facebook.com/dialog/oauth` avec un client_id EST la preuve que
+    le moyen de connexion existe cote serveur. On extrait client_id, scope et
+    redirect_uri — de quoi reconstruire l'URL de connexion a l'identique."""
+    url = AUTH_OAUTH.get(provider)
+    if not url:
+        return {"provider": provider, "supported": False, "error": "provider inconnu"}
+    opener = urllib.request.build_opener(_NoRedirect)
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA, "Accept": "text/html,*/*",
+        "Origin": "https://ome.tv", "Referer": "https://ome.tv/"})
+    out = {"provider": provider, "entry": url, "supported": False,
+           "status": None, "target": None, "client_id": None,
+           "redirect_uri": None, "scope": None, "error": None}
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            out["status"] = resp.status
+            out["target"] = resp.headers.get("Location")
+    except urllib.error.HTTPError as exc:
+        out["status"] = exc.code
+        out["target"] = exc.headers.get("Location")
+        if exc.code not in (301, 302, 303, 307, 308):
+            out["error"] = "http %d" % exc.code
+    except Exception as exc:
+        out["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:70])
+        return out
+    target = out.get("target") or ""
+    if target:
+        out["supported"] = True
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(target).query)
+        out["client_id"] = (query.get("client_id") or [None])[0]
+        out["redirect_uri"] = (query.get("redirect_uri") or [None])[0]
+        out["scope"] = (query.get("scope") or [None])[0]
+        out["host"] = urllib.parse.urlparse(target).netloc
+        out["response_type"] = (query.get("response_type") or [None])[0]
+    return out
+
+
 def auth_surface(userid=None):
     """Carte reelle de ce que leur backend expose comme connexion.
 
-    Deux volets : les methodes d'authentification presentes dans le client, et
-    les endpoints qui repondent. `userid` (le notre, capture en clair) permet de
-    tester s'il existe une route de profil publique — si elle existe, elle sert
-    aussi pour l'UserId du pair."""
-    report = {"ts": now_iso(), "providers": {}, "endpoints": [], "pages": {}}
+    Trois volets : les portes OAuth effectivement servies par api.ometv.chat,
+    l'annuaire public api/v1/users, et le canal ActionCable. `userid` (le notre,
+    capture en clair) sert a tester s'il existe une route de profil publique."""
+    report = {"ts": now_iso(), "providers": {}, "oauth": [], "endpoints": [],
+              "directory": None, "cable": None, "conclusion": None}
+
+    for provider in ("facebook", "google", "vk"):
+        entry = oauth_entry(provider)
+        report["oauth"].append(entry)
+        if entry.get("supported"):
+            report["providers"][provider] = {
+                "label": PROVIDERS.get(provider, {}).get("label", provider),
+                "client_id": entry.get("client_id"),
+                "redirect_uri": entry.get("redirect_uri"),
+                "host": entry.get("host"),
+                "preuve": "302 vers %s" % entry.get("host"),
+            }
 
     for host in AUTH_HOSTS:
         page = _http_probe(host)
         text = (page.get("snippet") or "")
         if page.get("status") == 200:
-            # le snippet ne suffit pas : on relit la page entiere
             try:
                 req = urllib.request.Request(host, headers={"User-Agent": UA})
                 with urllib.request.urlopen(req, timeout=8) as resp:
@@ -937,39 +1009,558 @@ def auth_surface(userid=None):
             hits = sum(blob.count(n) for n in needles)
             if hits:
                 found.append({"provider": name, "hits": hits})
-                report["providers"][name] = report["providers"].get(name, 0) + hits
-        report["pages"][host] = {"status": page.get("status"),
-                                 "len": len(text), "providers": found}
+        report["endpoints"].append({"url": host, "status": page.get("status"),
+                                    "len": len(text), "providers": found})
 
-    for host in ("https://ome.tv", "https://point-of-entry.com"):
-        for path in AUTH_PATHS:
-            url = host + path
-            entry = {"url": url, "method": "GET"}
-            entry.update(_http_probe(url))
-            if entry.get("snippet"):
-                entry["snippet"] = entry["snippet"][:200]
-            report["endpoints"].append(entry)
-        if userid:
-            for tmpl in ("/api/users/%s", "/api/user/%s", "/api/profile/%s",
-                         "/api/v1/users/%s", "/api/v1/user/%s"):
-                url = host + (tmpl % urllib.parse.quote(str(userid)))
-                entry = {"url": url, "method": "GET", "kind": "profil"}
-                entry.update(_http_probe(url))
-                if entry.get("snippet"):
-                    entry["snippet"] = entry["snippet"][:200]
-                report["endpoints"].append(entry)
+    directory = dir_users(limit=1)
+    if directory.get("ok"):
+        report["directory"] = {"url": OMEDIR_BASE + "/users", "status": 200,
+                               "profils_par_page": 200, "profondeur": 2000,
+                               "champs": sorted((directory.get("users") or [{}])[0].keys())}
+    else:
+        report["directory"] = {"url": OMEDIR_BASE + "/users",
+                               "status": directory.get("status"),
+                               "error": directory.get("error")}
 
-    answering = [e for e in report["endpoints"]
-                 if isinstance(e.get("status"), int) and e["status"] < 400]
-    report["answering"] = len(answering)
+    try:
+        cable = _http_probe("https://api.ometv.chat/cable", timeout=8)
+        report["cable"] = {"url": "wss://api.ometv.chat/cable",
+                           "status": cable.get("status")}
+    except Exception as exc:
+        report["cable"] = {"url": "wss://api.ometv.chat/cable",
+                           "error": type(exc).__name__}
+
+    if userid:
+        for tmpl in ("/users/%s", "/users/%s/photos"):
+            udir = dir_get(tmpl % urllib.parse.quote(str(userid)))
+            report["endpoints"].append({
+                "url": udir.get("url"), "status": udir.get("status"),
+                "kind": "profil pair", "ok": udir.get("ok"),
+                "error": udir.get("error")})
+
+    providers = sorted(report["providers"])
+    report["count"] = len(providers)
     report["conclusion"] = (
-        "providers vus dans le client : %s — routes qui repondent : %d/%d"
-        % (", ".join(sorted(report["providers"])) or "aucun",
-           len(answering), len(report["endpoints"])))
+        "connexion possible : %s | annuaire public : %s | cable : %s"
+        % (", ".join(PROVIDERS[p]["label"] for p in providers) or "aucune",
+           "vivant" if (report["directory"] or {}).get("status") == 200 else "muet",
+           (report["cable"] or {}).get("status") or "inconnu"))
     path = os.path.join(DIRS["reports"], "auth_%s.json" % stamp())
     atomic_json(path, report)
     report["path"] = path
     return report
+
+
+AUTH_CACHE = {"report": None, "pending": False, "at": None}
+
+
+def _auth_worker():
+    try:
+        AUTH_CACHE["report"] = auth_surface(PLAIN.own.get("UserId"))
+        AUTH_CACHE["at"] = now_iso()
+    except Exception as exc:
+        AUTH_CACHE["report"] = {"error": "%s: %s" % (type(exc).__name__, exc)}
+    finally:
+        AUTH_CACHE["pending"] = False
+
+
+def auth_report(fresh=False):
+    """La carte des connexions, en cache. L'UI ne paie jamais les trois 302."""
+    if fresh or (AUTH_CACHE["report"] is None and not AUTH_CACHE["pending"]):
+        if not AUTH_CACHE["pending"]:
+            AUTH_CACHE["pending"] = True
+            threading.Thread(target=_auth_worker, daemon=True).start()
+    return AUTH_CACHE["report"] or {"pending": True,
+                                    "note": "sonde des portes OAuth en cours"}
+
+
+# --------------------------------------------------------------------------- #
+#  UserId OmeTV — ce que l'identifiant lui-meme raconte
+# --------------------------------------------------------------------------- #
+
+def decode_userid(uid):
+    """Decode un UserId OmeTV et dit ce qu'il porte.
+
+    Trois formes possibles : base64url 22 caracteres (16 octets, donc un UUID),
+    hex 24 (ObjectId Mongo), ou texte libre. Un UUID v1 porte un horodatage et une
+    adresse MAC — un v4 ne porte rien. On distingue les deux au lieu de deviner."""
+    uid = (uid or "").strip()
+    out = {"raw": uid, "len": len(uid), "encoding": None, "bytes": None,
+           "kind": "inconnu", "note": None, "created": None, "node": None}
+    if not uid:
+        out["note"] = "vide"
+        return out
+
+    raw = None
+    if re.fullmatch(r"[A-Za-z0-9_-]{20,24}", uid):
+        pad = "=" * (-len(uid) % 4)
+        for decoder in (base64.urlsafe_b64decode, base64.b64decode):
+            try:
+                cand = decoder(uid + pad)
+            except Exception:
+                continue
+            if len(cand) == 16:
+                raw = cand
+                out["encoding"] = "base64url" if decoder is base64.urlsafe_b64decode else "base64"
+                break
+    if raw is None:
+        plain = uid.strip("{}").lower()
+        if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                        plain):
+            raw = bytes.fromhex(plain.replace("-", ""))
+            out["encoding"] = "uuid-texte"
+    if raw is None and re.fullmatch(r"[0-9a-fA-F]{24}", uid):
+        raw = bytes.fromhex(uid)
+        out["encoding"] = "hex24"
+    if raw is None and re.fullmatch(r"[0-9a-fA-F]{32}", uid):
+        raw = bytes.fromhex(uid)
+        out["encoding"] = "hex32"
+
+    if raw is None:
+        out["kind"] = "opaque"
+        out["note"] = "aucun octet decodable — identifiant aleatoire ou sale"
+        return out
+
+    out["bytes"] = raw.hex()
+    if len(raw) == 24:
+        # ObjectId : 4 octets de temps unix, 5 de machine, 3 de compteur
+        ts = struct.unpack(">I", raw[:4])[0]
+        out["kind"] = "objectid"
+        out["created"] = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(ts)) + "Z"
+        out["node"] = raw[4:9].hex()
+        out["note"] = "horodatage de creation lisible"
+        return out
+    if len(raw) == 16:
+        version = (raw[6] >> 4) & 0x0F
+        variant = (raw[8] >> 6) & 0x03
+        if version not in (1, 2, 3, 4, 5):
+            out["kind"] = "opaque16"
+            out["note"] = "16 octets aleatoires — pas un UUID standard"
+            return out
+        out["kind"] = "uuid"
+        out["version"] = version
+        if version == 1:
+            # 60 bits d'horodatage depuis le 15/10/1582, 100 ns par tick
+            ticks = ((raw[6] & 0x0F) << 56 | raw[7] << 48 | raw[8] << 40 |
+                     raw[9] << 32 | raw[10] << 24 | raw[11] << 16 |
+                     raw[12] << 8 | raw[13])
+            unix = (ticks - 0x01B21DD213814000) / 1e7
+            out["created"] = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(unix)) + "Z"
+            node = raw[10:16].hex()
+            out["node"] = node
+            out["node_multicast"] = bool(raw[10] & 0x01)
+            out["note"] = "UUID v1 — horodatage et adresse MAC du poste"
+        elif version == 4:
+            out["note"] = "UUID v4 — purement aleatoire, ne porte rien"
+        elif version == 3 or version == 5:
+            out["note"] = "UUID derive d'un hachage (MD5/SHA1) — non reversible"
+        else:
+            out["note"] = "UUID v%d — variante %d" % (version, variant)
+        return out
+    out["note"] = "%d octets" % len(raw)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+#  Boite mail — MX par DoH, verification RCPT, profil Gravatar
+# --------------------------------------------------------------------------- #
+
+DOH_ENDPOINTS = ["https://dns.google/resolve", "https://cloudflare-dns.com/dns-query"]
+MX_CACHE = {}
+
+
+def mx_lookup(domain):
+    """MX par DNS-over-HTTPS. stdlib ne sait pas resoudre un MX, DoH si."""
+    domain = (domain or "").strip().lower().rstrip(".")
+    if not domain or domain in MX_CACHE:
+        return MX_CACHE.get(domain, {"domain": domain, "mx": [], "error": "vide"})
+    out = {"domain": domain, "mx": [], "error": None, "source": None}
+    for base in DOH_ENDPOINTS:
+        url = base + "?name=" + urllib.parse.quote(domain) + "&type=MX"
+        try:
+            req = urllib.request.Request(url, headers={"Accept": "application/dns-json",
+                                                       "User-Agent": "OmeTvTracker/%s" % VERSION})
+            with urllib.request.urlopen(req, timeout=7) as resp:
+                data = json.loads(resp.read(200_000))
+            answer = data.get("Answer") or []
+            hosts = []
+            for rec in answer:
+                if rec.get("type") != 15:
+                    continue
+                parts = (rec.get("data") or "").split()
+                if len(parts) >= 2:
+                    hosts.append({"priority": int(parts[0]), "host": parts[1].rstrip(".")})
+            hosts.sort(key=lambda h: h["priority"])
+            out["mx"] = hosts
+            out["source"] = base
+            if not hosts and data.get("Status") == 3:
+                out["error"] = "domaine inexistant (NXDOMAIN)"
+            elif not hosts:
+                out["error"] = "aucun enregistrement MX"
+            break
+        except Exception as exc:
+            out["error"] = "%s: %s" % (type(exc).__name__, exc)
+            continue
+    MX_CACHE[domain] = out
+    return out
+
+
+SMTP_CACHE = {}
+
+
+def smtp_verify(email, sender="verif@ome.tv", timeout=9):
+    """Verifie qu'une boite existe par RCPT TO. Ne livre rien, ne stocke rien.
+
+    Beaucoup de MX acceptent le RCPT puis rejettent a la livraison : 'accepte'
+    veut dire 'le domaine reconnait ce compte comme plausible', pas 'j'ai livre'.
+    Un refus 550 est en revanche une preuve solide que la boite n'existe pas."""
+    email = (email or "").strip().lower()
+    if email in SMTP_CACHE:
+        return SMTP_CACHE[email]
+    out = {"email": email, "verdict": "inconnu", "code": None, "server": None,
+           "catch_all": None, "note": None}
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", email):
+        out["note"] = "adresse invalide"
+        SMTP_CACHE[email] = out
+        return out
+    domain = email.split("@", 1)[1]
+    mx = mx_lookup(domain)
+    out["mx"] = mx.get("mx") or []
+    if not out["mx"]:
+        out["verdict"] = "domaine mort"
+        out["note"] = mx.get("error") or "pas de MX"
+        SMTP_CACHE[email] = out
+        return out
+
+    def talk(host, rcpt):
+        sock = socket.create_connection((host, 25), timeout=timeout)
+        sock.settimeout(timeout)
+        stream = sock.makefile("rwb", buffering=0)
+
+        def read_reply():
+            line = stream.readline(4096).decode("utf-8", "replace")
+            return line
+
+        def cmd(text):
+            stream.write((text + "\r\n").encode())
+            return read_reply()
+
+        banner = read_reply()
+        if not banner.startswith("220"):
+            sock.close()
+            return None, "banner %r" % banner[:60]
+        cmd("EHLO ome.tv")
+        cmd("MAIL FROM:<%s>" % sender)
+        reply = cmd("RCPT TO:<%s>" % rcpt)
+        sock.close()
+        return reply, None
+
+    host = out["mx"][0]["host"]
+    try:
+        reply, err = talk(host, email)
+        out["server"] = host
+        if reply is None:
+            out["verdict"] = "injoignable"
+            out["note"] = err or "pas de banniere SMTP"
+        else:
+            out["code"] = reply[:3]
+            if reply.startswith("250") or reply.startswith("251"):
+                out["verdict"] = "accepte"
+                out["note"] = "le MX reconnait la boite (ou accepte tout)"
+            elif reply[:1] == "5":
+                out["verdict"] = "refuse"
+                out["note"] = "550 : la boite n'existe pas"
+            elif reply[:1] == "4":
+                out["verdict"] = "temporaire"
+                out["note"] = "4xx : greylisting probable, reessayer"
+            else:
+                out["verdict"] = "inconnu"
+                out["note"] = reply[:80]
+    except (OSError, socket.timeout) as exc:
+        out["verdict"] = "bloque"
+        out["note"] = "port 25 filtre ou FAI qui bloque (%s)" % type(exc).__name__
+    except Exception as exc:
+        out["verdict"] = "erreur"
+        out["note"] = type(exc).__name__
+    SMTP_CACHE[email] = out
+    return out
+
+
+def gravatar_profile(email):
+    """Le profil Gravatar complet : nom affiche, bio, et surtout comptes lies.
+
+    C'est le seul endroit ou une adresse mail rend d'elle-meme des reseaux
+    sociaux. Un profil existe ou n'existe pas — pas d'ambiguite."""
+    email = (email or "").strip().lower()
+    digest = hashlib.md5(email.encode()).hexdigest()
+    out = {"email": email, "hash": digest, "exists": False, "name": None,
+           "about": None, "location": None, "accounts": [], "profile_url": None,
+           "avatar": "https://www.gravatar.com/avatar/%s?d=404" % digest, "error": None}
+    try:
+        req = urllib.request.Request("https://gravatar.com/%s.json" % digest,
+                                     headers={"User-Agent": "OmeTvTracker/%s" % VERSION})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read(400_000))
+    except urllib.error.HTTPError as exc:
+        out["error"] = "404" if exc.code == 404 else "http %d" % exc.code
+        return out
+    except Exception as exc:
+        out["error"] = type(exc).__name__
+        return out
+    entry = (data.get("entry") or [{}])[0]
+    out["exists"] = True
+    out["name"] = (entry.get("displayName") or entry.get("name") or {}).get("formatted") \
+        if isinstance(entry.get("name"), dict) else entry.get("displayName")
+    if isinstance(entry.get("name"), dict):
+        out["name"] = entry["name"].get("formatted")
+    out["about"] = entry.get("aboutMe")
+    out["location"] = entry.get("currentLocation")
+    out["profile_url"] = entry.get("profileUrl")
+    for acc in entry.get("accounts") or []:
+        out["accounts"].append({
+            "service": acc.get("shortname"),
+            "url": acc.get("url"),
+            "username": acc.get("username"),
+            "label": acc.get("display"),
+            "verified": bool(acc.get("verified")),
+        })
+    return out
+
+
+def email_rep(email):
+    """emailrep.io : reputation de l'adresse et profils publics associes."""
+    email = (email or "").strip().lower()
+    out = {"email": email, "ok": False, "reputation": None, "suspicious": None,
+           "references": None, "profiles": [], "details": {}, "error": None}
+    try:
+        req = urllib.request.Request("https://emailrep.io/" + urllib.parse.quote(email),
+                                     headers={"User-Agent": "OmeTvTracker/%s" % VERSION,
+                                              "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read(200_000))
+        out["ok"] = True
+        out["reputation"] = data.get("reputation")
+        out["suspicious"] = data.get("suspicious")
+        out["references"] = data.get("references")
+        out["profiles"] = data.get("profiles") or []
+        out["details"] = data.get("details") or {}
+    except urllib.error.HTTPError as exc:
+        out["error"] = "http %d (quota ou cle requise)" % exc.code
+    except Exception as exc:
+        out["error"] = type(exc).__name__
+    return out
+
+
+# --------------------------------------------------------------------------- #
+#  Moyens de connexion — ce qu'OmeTV accepte, et ou chaque porte mene
+# --------------------------------------------------------------------------- #
+
+PROVIDERS = {
+    "facebook": {"label": "Facebook", "markers": ("facebook", "fb-login", "fbconnect", "fb_login")},
+    "google": {"label": "Google", "markers": ("accounts.google", "google-signin", "gsi/client", "google_id")},
+    "apple": {"label": "Apple", "markers": ("appleid", "sign in with apple", "apple_id")},
+    "vk": {"label": "VK", "markers": ("vk.com", "vkontakte", "vk_id")},
+    "ok": {"label": "OK.ru", "markers": ("ok.ru", "odnoklassniki")},
+    "instagram": {"label": "Instagram", "markers": ("instagram.com", "ig_id")},
+    "tiktok": {"label": "TikTok", "markers": ("tiktok.com", "tt_id")},
+    "telegram": {"label": "Telegram", "markers": ("telegram", "tg_id")},
+    "discord": {"label": "Discord", "markers": ("discord.com", "discord_id")},
+    "email": {"label": "E-mail", "markers": ("password", "email", "mail")},
+    "phone": {"label": "Telephone", "markers": ("phone", "sms", "telephone")},
+    "guest": {"label": "Invite (aucun compte)", "markers": ()},
+}
+
+PROVIDER_ORDER = ["facebook", "google", "apple", "vk", "ok", "instagram", "tiktok",
+                  "telegram", "discord", "email", "phone", "guest"]
+
+
+def provider_pivots(provider, name=None, email=None, username=None, userid=None):
+    """Le moyen de connexion connu, voila les portes qu'il ouvre.
+
+    Un provider seul ne donne pas un compte : il dit ou chercher. Chaque entree
+    est une URL qui accepte le nom, le pseudo ou l'email deja en main."""
+    provider = (provider or "").lower().strip()
+    q_name = urllib.parse.quote((name or "").strip())
+    q_user = urllib.parse.quote((username or "").strip())
+    q_mail = urllib.parse.quote((email or "").strip())
+    has_name, has_user, has_mail = bool(q_name), bool(q_user), bool(q_mail)
+    out = []
+
+    def add(label, url, needs=None, note=None):
+        if needs and not {"name": has_name, "user": has_user, "mail": has_mail}[needs]:
+            return
+        out.append({"name": label, "url": url, "note": note})
+
+    if provider == "facebook":
+        add("Facebook — recherche par nom", "https://www.facebook.com/search/top?q=%s" % q_name, "name")
+        add("Facebook — annuaire public", "https://www.facebook.com/public/%s" % q_name, "name")
+        add("Facebook — recouvrement par email", "https://www.facebook.com/login/identify?ctx=recover", "mail",
+            "saisir l'email : Facebook répond si un compte y est rattaché")
+        add("Facebook — page du pseudo", "https://www.facebook.com/%s" % q_user, "user")
+        if userid:
+            add("Facebook — avatar par ID", "https://graph.facebook.com/%s/picture?type=large"
+                % urllib.parse.quote(str(userid)))
+        add("Facebook — bibliothèque de pubs", "https://www.facebook.com/ads/library/?q=%s" % q_name, "name")
+    elif provider == "google":
+        add("Google — recherche du nom", "https://www.google.com/search?q=%s" % q_name, "name")
+        add("Google — recherche de l'email", 'https://www.google.com/search?q="%s"' % q_mail, "mail")
+        add("Compte Google — existence", "https://accounts.google.com/signin/v2/identifier?identifier=%s" % q_mail, "mail",
+            "la page répond avant le mot de passe : compte existant ou non")
+        add("Google — recouvrement", "https://accounts.google.com/signin/recovery", "mail")
+        add("Google Maps — avis", "https://www.google.com/maps/contrib/search/%s" % q_name, "name")
+    elif provider == "apple":
+        add("Apple ID — recouvrement", "https://iforgot.apple.com/password/verify/appleid",
+            note="saisir l'email : Apple dit si un Apple ID existe")
+    elif provider == "vk":
+        add("VK — personnes", "https://vk.com/people?c[name]=%s" % q_name, "name")
+        add("VK — recherche globale", "https://vk.com/search?c[q]=%s&c[section]=people" % q_name, "name")
+        add("VK — page", "https://vk.com/%s" % q_user, "user")
+        add("VK — par telephone", "https://vk.com/search?c[q]=%s" % q_name, "name")
+    elif provider == "ok":
+        add("OK.ru — recherche", "https://ok.ru/search?st.query=%s" % q_name, "name")
+    elif provider == "instagram":
+        add("Instagram — profil", "https://www.instagram.com/%s/" % q_user, "user")
+        add("Instagram — recherche par nom", "https://www.instagram.com/web/search/topsearch/?query=%s" % q_name, "name")
+        add("Instagram — recouvrement", "https://www.instagram.com/accounts/password/reset/", "mail")
+    elif provider == "tiktok":
+        add("TikTok — profil", "https://www.tiktok.com/@%s" % q_user, "user")
+        add("TikTok — recherche", "https://www.tiktok.com/search/user?q=%s" % q_name, "name")
+    elif provider == "telegram":
+        add("Telegram — pseudo", "https://t.me/%s" % q_user, "user")
+        add("Telegram — recherche", "https://t.me/s/%s" % q_user, "user")
+    elif provider == "discord":
+        if userid:
+            add("Discord — profil par ID", "https://discord.com/users/%s" % urllib.parse.quote(str(userid)))
+        add("Discord — recherche par pseudo", "https://discord.com/users/@me", "user")
+    elif provider == "email":
+        if email:
+            digest = hashlib.md5(email.strip().lower().encode()).hexdigest()
+            add("Gravatar — profil complet", "https://gravatar.com/%s.json" % digest, note="comptes lies")
+            add("Gravatar — page", "https://gravatar.com/%s" % digest)
+            add("Have I Been Pwned", "https://haveibeenpwned.com/account/" + q_mail)
+            add("EmailRep", "https://emailrep.io/%s" % q_mail)
+            add("Hunter — verification", "https://hunter.io/verify/%s" % q_mail)
+        add("Google — email exact", 'https://www.google.com/search?q="%s"' % q_mail, "mail")
+        add("GitHub — code", "https://github.com/search?q=%s&type=code" % q_mail, "mail")
+        add("Epieos", "https://epieos.com/?q=%s&t=email" % q_mail, "mail")
+    elif provider == "phone":
+        add("Truecaller", "https://www.truecaller.com/search/fr/%s" % q_name, "name")
+        add("Epieos — telephone", "https://epieos.com/?q=%s&t=phone" % q_name, "name")
+    elif provider == "guest":
+        out.append({"name": "Aucun compte — rien a pivotter",
+                    "url": None,
+                    "note": "OmeTV en invite : seul le reseau et le visage restent"})
+    if userid and provider not in ("guest",):
+        out.append({"name": "OmeTV — profil public par UserId",
+                    "url": "https://ome.tv/user/%s" % urllib.parse.quote(str(userid)),
+                    "note": "a tester : la route peut ne pas exister"})
+    return out
+
+
+def provider_detect(text, fields=None):
+    """Quels moyens de connexion le client ou la frame mentionne vraiment."""
+    blob = (text or "").lower()
+    hits = {}
+    for key in PROVIDER_ORDER:
+        for marker in PROVIDERS[key]["markers"]:
+            n = blob.count(marker)
+            if n:
+                hits[key] = hits.get(key, 0) + n
+    if fields:
+        for key, value in fields.items():
+            low = str(key).lower()
+            if low in ("provider", "auth", "authtype", "social", "login", "signupwith"):
+                for cand, meta in PROVIDERS.items():
+                    if str(value).lower() in meta["markers"] or cand == str(value).lower():
+                        hits[cand] = hits.get(cand, 0) + 2
+    ranked = sorted(hits.items(), key=lambda kv: -kv[1])
+    return [{"provider": k, "label": PROVIDERS.get(k, {}).get("label", k), "hits": v}
+            for k, v in ranked]
+
+
+def email_chain(email, verify_mail=True):
+    """Une adresse -> tout ce qu'elle rend, dans l'ordre de solidite.
+
+    Gravatar d'abord : s'il existe, il porte souvent les comptes lies. SMTP
+    ensuite : il dit si la boite existe vraiment. EmailRep en dernier."""
+    email = (email or "").strip().lower()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", email):
+        return {"error": "email invalide", "email": email}
+    out = {"email": email, "domain": email.split("@", 1)[1], "steps": [],
+           "accounts": [], "verdict": None}
+    grav = gravatar_profile(email)
+    out["gravatar"] = grav
+    if grav.get("exists"):
+        out["accounts"] = grav.get("accounts") or []
+        out["steps"].append("Gravatar : profil existant (%d compte(s) lie(s))" % len(out["accounts"]))
+    else:
+        out["steps"].append("Gravatar : aucun profil")
+    if verify_mail:
+        mail = smtp_verify(email)
+        out["smtp"] = mail
+        out["steps"].append("SMTP %s : %s" % (email.split("@", 1)[1], mail.get("verdict")))
+    out["mx"] = mx_lookup(out["domain"])
+    rep = email_rep(email)
+    out["emailrep"] = rep
+    if rep.get("ok"):
+        out["steps"].append("EmailRep : reputation %s, %d profil(s)"
+                            % (rep.get("reputation"), len(rep.get("profiles") or [])))
+        for prof in rep.get("profiles") or []:
+            if prof not in out["accounts"]:
+                out["accounts"].append({"service": "emailrep", "url": prof})
+    smtp_verdict = (out.get("smtp") or {}).get("verdict")
+    if out.get("accounts"):
+        out["verdict"] = "comptes lies trouves"
+    elif smtp_verdict == "accepte":
+        out["verdict"] = "boite existante, pas de compte public lie"
+    elif smtp_verdict == "refuse":
+        out["verdict"] = "boite inexistante"
+    else:
+        out["verdict"] = "indetermine"
+    out["pivots"] = provider_pivots("email", email=email)
+    return out
+
+
+def login_block(session, plain):
+    """Le bloc 'moyen de connexion' de la fiche personne.
+
+    Trois sources, dans cet ordre : ce que le pair a envoye en clair, ce que le
+    client OmeTV supporte, et ce que killywilly a saisi a la main."""
+    peer = (plain or {}).get("peer") or {}
+    provider_counts = (plain or {}).get("provider") or {}
+    declared = session.get("provider") or {}
+    detected = [{"provider": k, "label": PROVIDERS.get(k, {}).get("label", k), "hits": v}
+                for k, v in sorted(provider_counts.items(), key=lambda kv: -kv[1])]
+    userid = peer.get("UserId") or session.get("peer_userid")
+    block = {
+        "peer_userid": userid,
+        "userid_analysis": decode_userid(userid) if userid else None,
+        "peer_fields": {k: v for k, v in peer.items() if not k.startswith("_")},
+        "detected_providers": detected,
+        "declared": declared or None,
+        "supported": sorted(provider_counts) or [],
+        "pivots": [],
+        "evidence": None,
+    }
+    active = (declared.get("provider") if declared else None) or \
+             (detected[0]["provider"] if detected else None) or "guest"
+    block["active_provider"] = active
+    block["active_label"] = PROVIDERS.get(active, {}).get("label", active)
+    block["pivots"] = provider_pivots(
+        active,
+        name=(declared or {}).get("name") or session.get("identity_name"),
+        email=(declared or {}).get("email"),
+        username=(declared or {}).get("username") or session.get("pseudo"),
+        userid=userid)
+    if declared:
+        block["evidence"] = "declare a la main (%s)" % declared.get("source", "saisie")
+    elif detected:
+        block["evidence"] = "vu dans les frames en clair du pair"
+    elif userid:
+        block["evidence"] = "UserId capture, aucun provider annonce"
+    else:
+        block["evidence"] = "aucun signal de compte — session invite"
+    return block
 
 
 # --------------------------------------------------------------------------- #
@@ -1176,6 +1767,951 @@ def hamming(a, b):
         return bin(int(a, 16) ^ int(b, 16)).count("1")
     except (TypeError, ValueError):
         return 64
+
+
+# --------------------------------------------------------------------------- #
+#  JPEG sans dependance — decodage des seuls coefficients DC
+# --------------------------------------------------------------------------- #
+
+class _BitReader:
+    """Lecteur de bits JPEG : bourrage 0xFF00, saut des marqueurs de restart."""
+
+    def __init__(self, data, pos):
+        self.data = data
+        self.pos = pos
+        self.cur = 0
+        self.bit = 0
+        self.eof = False
+
+    def _next_byte(self):
+        data = self.data
+        while True:
+            if self.pos >= len(data):
+                self.eof = True
+                return 0
+            byte = data[self.pos]
+            self.pos += 1
+            if byte != 0xFF:
+                return byte
+            nxt = data[self.pos] if self.pos < len(data) else 0
+            if nxt == 0x00:
+                self.pos += 1
+                return 0xFF
+            if 0xD0 <= nxt <= 0xD7:
+                self.pos += 1
+                self.cur = 0
+                self.bit = 0
+                continue
+            if nxt == 0xFF:
+                continue
+            if nxt == 0xD9 or nxt == 0xDA:
+                # fin de scan ou nouveau scan : le reste du flux n'est plus
+                # a nous. Une vignette tronquee reste hachable, on pad a zero.
+                self.eof = True
+                return 0
+            self.pos += 1
+            continue
+
+    def read(self, n):
+        value = 0
+        for _ in range(n):
+            if self.bit == 0:
+                self.cur = self._next_byte()
+                self.bit = 8
+            self.bit -= 1
+            value = (value << 1) | ((self.cur >> self.bit) & 1)
+        return value
+
+    def decode(self, table):
+        code = 0
+        for length in range(1, 17):
+            if self.eof and self.bit == 0:
+                return 0
+            code = (code << 1) | self.read(1)
+            found = table.get((length, code))
+            if found is not None:
+                return found
+        return 0
+
+
+def _huff_table(counts, values):
+    table = {}
+    code = 0
+    index = 0
+    for length in range(1, 17):
+        for _ in range(counts[length - 1]):
+            table[(length, code)] = values[index]
+            index += 1
+            code += 1
+        code <<= 1
+    return table
+
+
+def _extend(value, bits):
+    if bits == 0:
+        return 0
+    return value - (1 << bits) + 1 if value < (1 << (bits - 1)) else value
+
+
+def jpeg_dc_grid(blob):
+    """Decode un JPEG baseline en gardant uniquement les coefficients DC.
+
+    Le DC d'un bloc 8x8 dequantifie EST la moyenne du bloc. On obtient donc une
+    miniature W/8 x H/8 sans jamais faire d'IDCT : assez pour une empreinte,
+    cent fois moins de calcul qu'un decodage complet."""
+    if not blob.startswith(b"\xff\xd8"):
+        raise ValueError("pas un JPEG")
+    pos = 2
+    quant = {}
+    huff_dc = {}
+    huff_ac = {}
+    frame = None
+    restart = 0
+    while pos + 4 <= len(blob):
+        if blob[pos] != 0xFF:
+            pos += 1
+            continue
+        marker = blob[pos + 1]
+        pos += 2
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue
+        if marker == 0xD9:
+            break
+        if pos + 2 > len(blob):
+            break
+        length = struct.unpack(">H", blob[pos:pos + 2])[0]
+        seg = blob[pos + 2:pos + length]
+        pos += length
+        if marker == 0xDB:
+            i = 0
+            while i < len(seg):
+                pq = seg[i] >> 4
+                tq = seg[i] & 0x0F
+                i += 1
+                size = 128 if pq else 64
+                quant[tq] = list(seg[i:i + size])
+                i += size
+        elif marker == 0xC4:
+            i = 0
+            while i < len(seg):
+                tc = seg[i] >> 4
+                th = seg[i] & 0x0F
+                i += 1
+                counts = list(seg[i:i + 16])
+                i += 16
+                total = sum(counts)
+                values = list(seg[i:i + total])
+                i += total
+                if tc == 0:
+                    huff_dc[th] = _huff_table(counts, values)
+                else:
+                    huff_ac[th] = _huff_table(counts, values)
+        elif marker in (0xC0, 0xC1):
+            if len(seg) < 6:
+                raise ValueError("SOF tronque")
+            precision = seg[0]
+            height, width = struct.unpack(">HH", seg[1:5])
+            ncomp = seg[5]
+            if len(seg) < 6 + ncomp * 3:
+                raise ValueError("SOF tronque (%d composantes annoncees)" % ncomp)
+            comps = []
+            for c in range(ncomp):
+                cid = seg[6 + c * 3]
+                hv = seg[7 + c * 3]
+                tq = seg[8 + c * 3]
+                comps.append({"id": cid, "h": hv >> 4, "v": hv & 0x0F, "q": tq})
+            frame = {"w": width, "h": height, "comps": comps, "prec": precision}
+        elif marker in (0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            raise ValueError("JPEG progressif ou non baseline (SOF %02X)" % marker)
+        elif marker == 0xDD:
+            restart = struct.unpack(">H", seg[0:2])[0]
+        elif marker == 0xDA:
+            if frame is None:
+                raise ValueError("SOS avant SOF")
+            if not seg:
+                raise ValueError("SOS tronque")
+            nsel = seg[0]
+            if len(seg) < 1 + nsel * 2:
+                raise ValueError("SOS tronque (%d composantes annoncees)" % nsel)
+            picks = []
+            for s in range(nsel):
+                cs = seg[1 + s * 2]
+                td = seg[2 + s * 2] >> 4
+                ta = seg[2 + s * 2] & 0x0F
+                picks.append((cs, td, ta))
+            return _jpeg_scan_dc(blob, pos, frame, quant, huff_dc, huff_ac, picks, restart)
+    raise ValueError("aucun scan trouve")
+
+
+def _jpeg_scan_dc(blob, pos, frame, quant, huff_dc, huff_ac, picks, restart):
+    """Parcourt les MCU, garde le DC, saute l'AC.
+
+    L'AC doit etre consomme meme s'il ne sert pas : sans ca le lecteur de bits
+    se decale des le premier bloc et tout le reste est du bruit."""
+    width, height = frame["w"], frame["h"]
+    comps = frame["comps"]
+    hmax = max(c["h"] for c in comps) or 1
+    vmax = max(c["v"] for c in comps) or 1
+    cols = (width + 8 * hmax - 1) // (8 * hmax)
+    rows = (height + 8 * vmax - 1) // (8 * vmax)
+    by_id = {c["id"]: c for c in comps}
+    active = []
+    for cid, td, ta in picks:
+        comp = by_id[cid]
+        if td not in huff_dc:
+            raise ValueError("table DC %d absente" % td)
+        comp["dc"] = huff_dc[td]
+        comp["ac"] = huff_ac.get(ta)
+        comp["pred"] = 0
+        comp["gw"] = cols * comp["h"]
+        comp["gh"] = rows * comp["v"]
+        comp["plane"] = [0] * (comp["gw"] * comp["gh"])
+        active.append(comp)
+    reader = _BitReader(blob, pos)
+
+    def skip_ac(table):
+        k = 1
+        while k < 64:
+            symbol = reader.decode(table)
+            run = symbol >> 4
+            size = symbol & 0x0F
+            if size == 0:
+                if run == 15:
+                    k += 16
+                    continue
+                return
+            k += run + 1
+            if size:
+                reader.read(size)
+
+    mcu = 0
+    for my in range(rows):
+        for mx in range(cols):
+            if restart and mcu and mcu % restart == 0:
+                for comp in active:
+                    comp["pred"] = 0
+            mcu += 1
+            for comp in active:
+                table = quant.get(comp["q"]) or [1]
+                scale = table[0] or 1
+                for by in range(comp["v"]):
+                    for bx in range(comp["h"]):
+                        size = reader.decode(comp["dc"])
+                        diff = _extend(reader.read(size), size) if size else 0
+                        comp["pred"] += diff
+                        gx = mx * comp["h"] + bx
+                        gy = my * comp["v"] + by
+                        if gx < comp["gw"] and gy < comp["gh"]:
+                            comp["plane"][gy * comp["gw"] + gx] = comp["pred"] * scale
+                        if comp["ac"] is not None:
+                            skip_ac(comp["ac"])
+    luma = active[0]
+    return {"w": width, "h": height, "gw": luma["gw"], "gh": luma["gh"],
+            "plane": luma["plane"], "ncomp": len(comps)}
+
+
+def _grid_resize(src, sw, sh, tw, th):
+    """Moyenne de blocs sur une grille, sans passer par une image RGB."""
+    out = [0] * (tw * th)
+    counts = [0] * (tw * th)
+    for y in range(sh):
+        dest = min(th - 1, y * th // sh) * tw
+        base = y * sw
+        for x in range(sw):
+            cell = dest + min(tw - 1, x * tw // sw)
+            out[cell] += src[base + x]
+            counts[cell] += 1
+    for i in range(tw * th):
+        if counts[i]:
+            out[i] //= counts[i]
+    return out
+
+
+def _grid_grow(src, sw, sh, tw, th):
+    """Agrandit une grille par replication de blocs.
+
+    Un JPEG de 32x32 ne donne que 4x4 coefficients DC — trop peu pour un dHash
+    9x8. Refuser serait perdre une petite vignette ; on etire la grille pour
+    que l'empreinte reste calculable et comparable."""
+    out = [0] * (tw * th)
+    for y in range(th):
+        sy = min(sh - 1, y * sh // th)
+        for x in range(tw):
+            sx = min(sw - 1, x * sw // tw)
+            out[y * tw + x] = src[sy * sw + sx]
+    return out
+
+
+def jpeg_signature(blob):
+    """Empreinte perceptuelle d'un JPEG, sans PIL : dHash + aHash."""
+    grid = jpeg_dc_grid(blob)
+    plane = grid["plane"]
+    gw, gh = grid["gw"], grid["gh"]
+    if gw < 9 or gh < 8:
+        plane = _grid_grow(plane, gw, gh, max(9, gw), max(8, gh))
+        gw, gh = max(9, gw), max(8, gh)
+    low, high = min(plane), max(plane)
+    span = (high - low) or 1
+    norm = [(v - low) * 255 // span for v in plane]
+
+    small = _grid_resize(norm, gw, gh, 9, 8)
+    bits = 0
+    for y in range(8):
+        row = y * 9
+        for x in range(8):
+            bits = (bits << 1) | (1 if small[row + x] > small[row + x + 1] else 0)
+
+    awe = _grid_resize(norm, gw, gh, 8, 8)
+    avg = sum(awe) / len(awe)
+    abits = 0
+    for value in awe:
+        abits = (abits << 1) | (1 if value > avg else 0)
+
+    return {"width": grid["w"], "height": grid["h"], "grid": [gw, gh],
+            "components": grid["ncomp"],
+            "dhash": "%016x" % (bits & 0xFFFFFFFFFFFFFFFF),
+            "ahash": "%016x" % (abits & 0xFFFFFFFFFFFFFFFF)}
+
+
+JPEG_CACHE = {}
+
+
+def avatar_dhash(url, timeout=12):
+    """dHash d'un avatar distant, cache par URL. Aucune image ecrite sur disque."""
+    if not url:
+        return {"url": url, "error": "vide"}
+    if url in JPEG_CACHE:
+        return JPEG_CACHE[url]
+    out = {"url": url, "dhash": None, "error": None, "bytes": 0}
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "image/*"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            blob = resp.read(900_000)
+        out["bytes"] = len(blob)
+        sig = jpeg_signature(blob)
+        out.update({"dhash": sig["dhash"], "ahash": sig["ahash"],
+                    "size": [sig["width"], sig["height"]]})
+    except Exception as exc:
+        out["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:60])
+    if len(JPEG_CACHE) > 5000:
+        JPEG_CACHE.clear()
+    JPEG_CACHE[url] = out
+    return out
+
+
+# --------------------------------------------------------------------------- #
+#  Annuaire OmeTV — api.ometv.chat, la couche profil que le lobby cache
+# --------------------------------------------------------------------------- #
+
+OMEDIR_BASE = "https://api.ometv.chat/api/v1"
+ANON_DEPTH = 150
+CITY_INDEX = {}
+# table apprise a la main sur l'annuaire : 79 villes francaises. point de depart,
+# pas une verite - elle se complete et se reecrit a chaque lecture de profils.
+CITY_SEED = json.loads(r"""{
+"Agonac": 264453196, "Albi": 264387002, "Amboise": 264408304, "Amiens": 264379604,
+"Angers": 264346770, "Angoul\u00eame": 264398418, "Annecy": 264343283, "Antibes": 264342163,
+"Antony": 264396870, "Asfeld": 264453528, "Beaupr\u00e9": 264383172, "Beauvais": 264371457,
+"Belfort": 264398961, "Bordeaux": 264342218, "Boulogne-Billancourt": 264398721,
+"Caen": 264348408, "Cenon": 264383441, "Cergy": 264395730, "Choisy-le-Roi": 264342099,
+"Clermont-Ferrand": 264362548, "Corbeil-Essonnes": 264347633, "Crosne": 264455539,
+"Cr\u00e9on": 264455501, "Dijon": 264368375, "Estaires": 264358748,
+"Fontenay-sous-Bois": 264362935, "Gagny": 264404081, "Gouvieux": 264414565,
+"Hendaye": 264409144, "Istres": 264347824, "L'Aigle": 264415410, "Lauterbourg": 264381992,
+"Laventie": 264424628, "Le Blanc-Mesnil": 264374995, "Lens": 264345315,
+"Les Aix-d'Angillon": 264457810, "Levallois-Perret": 264345202, "Ligny-en-Barrois": 264458009,
+"Lille": 264343048, "Lyon": 264571770, "Magnanville": 264458227, "Mantes-la-Jolie": 264348621,
+"Marseille": 264342101, "Maule": 264633611, "Maureillas-las-Illas": 264458471,
+"Mulhouse": 264341546, "M\u00e2con": 264341727, "Nanterre": 264355040, "Nantes": 264341410,
+"Nice": 264571987, "Nogent-sur-Marne": 264402358, "Oyonnax": 264346746, "Paris": 264341084,
+"Paris 1er Arrondissement": 264415350, "Pessac": 264401364, "Quimper": 264345017,
+"Reims": 264344886, "Rennes": 264343149, "Rez\u00e9": 264402569,
+"Romilly-sur-Seine": 264396668, "Roquebrune-sur-Argens": 264424213, "Rouen": 264344581,
+"Saint-Denis": 264593909, "Saint-Genest-Lerpt": 264425479, "Saint-Gratien": 264345675,
+"Saint-G\u00e9ly-du-Fesc": 264460600, "Saint-Soulan": 264461533, "Saint-Usage": 264613107,
+"Saint-\u00c9tienne": 264368137, "Sauz\u00e9-Vaussais": 264461289, "Serris": 264347458,
+"Steenwerck": 264461610, "Strasbourg": 264342332, "Suresnes": 264395694, "Toulouse": 264344161,
+"Tours": 264341730, "Vichy": 264386726, "Vienne": 264348107, "Walincourt": 264462481
+}""")
+
+CITY_PATH = os.path.join(DIRS["cache"], "cities.json")
+
+# L'avatar d'un profil d'annuaire porte l'identifiant interne de l'utilisateur :
+#   cdn.ometv.chat/uploads/users/<uuid>/thumb_<horodatage>.jpg
+# Le lobby transmet le meme identifiant en base64url 22 caracteres (16 octets).
+# C'est la seule jointure exacte entre une session et un profil — pas le visage,
+# pas le pseudo : l'identifiant lui-meme.
+UUID_PATH = os.path.join(DIRS["cache"], "uuids.json")
+UUID_INDEX = {}
+UUID_LOCK = threading.Lock()
+UUID_MAX = 60_000
+DIR_CACHE = {}
+DIR_LOCK = threading.Lock()
+DIR_PACE = {"last": 0.0, "gap": 1.2, "blocked_until": 0.0, "city_dirty": False}
+
+
+def cities_load():
+    """Recharge la table ville -> cityId apprise aux lancements precedents."""
+    try:
+        with open(CITY_PATH, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        raw = {}
+    if not CITY_INDEX:
+        CITY_INDEX.update(CITY_SEED)
+    if isinstance(raw, dict):
+        for city, cid in raw.items():
+            if city and isinstance(cid, int):
+                CITY_INDEX[city] = cid
+    return len(CITY_INDEX)
+
+
+def cities_save(force=False):
+    """Ecrit la table seulement si elle a bouge."""
+    with DIR_LOCK:
+        if not force and not DIR_PACE["city_dirty"]:
+            return False
+        DIR_PACE["city_dirty"] = False
+        snapshot = dict(CITY_INDEX)
+    try:
+        atomic_json(CITY_PATH, snapshot)
+        return True
+    except Exception:
+        return False
+
+
+cities_load()
+
+
+def _dir_wait():
+    """Un appel toutes les 1,2 s. Cloudflare renvoie 429 sans cela."""
+    with DIR_LOCK:
+        now = time.time()
+        if now < DIR_PACE["blocked_until"]:
+            time.sleep(min(6.0, DIR_PACE["blocked_until"] - now))
+            now = time.time()
+        delta = now - DIR_PACE["last"]
+        if delta < DIR_PACE["gap"]:
+            time.sleep(DIR_PACE["gap"] - delta)
+        DIR_PACE["last"] = time.time()
+
+
+def _cdp_new_target(port, url="about:blank", timeout=8):
+    """Ouvre un onglet via /json/new — PUT obligatoire depuis Chrome 111."""
+    endpoint = "http://127.0.0.1:%d/json/new?%s" % (
+        port, urllib.parse.quote(url, safe=""))
+    req = urllib.request.Request(endpoint, method="PUT")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read(200_000))
+
+
+def _cdp_close_target(port, target_id, timeout=5):
+    try:
+        urllib.request.urlopen("http://127.0.0.1:%d/json/close/%s"
+                               % (port, urllib.parse.quote(target_id)),
+                               timeout=timeout).read()
+    except Exception:
+        pass
+
+
+def cdp_fetch_json(url, debug_port=None, timeout=30):
+    """Lit une URL JSON avec le Chrome du tracker.
+
+    api.ometv.chat est derriere Cloudflare et bloque la signature TLS de Python
+    par un 429. Chrome a la vraie signature, le vrai profil et resout le
+    challenge tout seul : on lui emprunte son onglet."""
+    port = debug_port or getattr(AUTO, "debug_port", 9222)
+    try:
+        if not AUTO.debug_ready():
+            return {"ok": False, "error": "aucun Chrome en debug sur %d" % port}
+    except Exception:
+        return {"ok": False, "error": "Chrome debug injoignable"}
+    try:
+        target = _cdp_new_target(port)
+    except Exception as exc:
+        return {"ok": False, "error": "onglet refuse: %s" % type(exc).__name__}
+    tid = target.get("id")
+    ws_url = target.get("webSocketDebuggerUrl")
+    if not tid or not ws_url:
+        return {"ok": False, "error": "onglet sans websocket"}
+    ws = None
+    try:
+        ws = WSClient(ws_url, timeout=8)
+        ws.send({"id": 1, "method": "Runtime.enable"})
+        ws.send({"id": 2, "method": "Page.enable"})
+        ws.send({"id": 3, "method": "Page.navigate", "params": {"url": url}})
+        deadline = time.time() + timeout
+        started = time.time()
+        reloaded = False
+        text = ""
+        probe = ("(function(){try{var b=document.body;if(!b)return '';"
+                 "var t=b.innerText||b.textContent||'';"
+                 "if(t.length>1)return t;"
+                 "var p=b.querySelector('pre');"
+                 "return p?(p.innerText||''):t}catch(e){return ''}})()")
+        challenge = ("just a moment", "vérification de sécurité",
+                     "verification de securite", "cf-browser-verification",
+                     "challenge-platform", "ray id")
+        while time.time() < deadline:
+            ws.send({"id": 10, "method": "Runtime.evaluate",
+                     "params": {"expression": probe, "returnByValue": True,
+                                "awaitPromise": False}})
+            for _ in range(60):
+                msg = ws.read_json()
+                if msg.get("id") == 10:
+                    result = (msg.get("result") or {}).get("result") or {}
+                    text = result.get("value") or ""
+                    break
+            stripped = text.strip()
+            if stripped.startswith("{"):
+                try:
+                    return {"ok": True, "data": json.loads(stripped), "via": "chrome"}
+                except ValueError:
+                    pass
+            low = stripped.lower()
+            if any(marker in low for marker in challenge):
+                # Cloudflare sert un challenge JS avant le JSON. Un rechargement
+                # apres le premier passage suffit presque toujours a le lever.
+                if not reloaded and time.time() - started > 8:
+                    ws.send({"id": 20, "method": "Page.reload",
+                             "params": {"ignoreCache": True}})
+                    reloaded = True
+                time.sleep(2.0)
+                continue
+            time.sleep(0.6)
+        return {"ok": False, "error": "pas de JSON apres %ds" % timeout,
+                "body": text[:160]}
+    except Exception as exc:
+        return {"ok": False, "error": "%s: %s" % (type(exc).__name__, str(exc)[:70])}
+    finally:
+        if ws is not None:
+            ws.close()
+        if tid:
+            _cdp_close_target(port, tid)
+
+
+def _dir_token():
+    """Jeton de session s'il a ete capture en clair, sinon None.
+
+    Sans jeton l'annuaire s'arrete a 150 profils. Si le pair — ou nous — a
+    laisse passer un accessToken dans une frame, la profondeur devient la sienne.
+    """
+    try:
+        with PLAIN.lock:
+            for name in ("Token", "Hmac"):
+                values = PLAIN.keys.get(name) or []
+                for value in values:
+                    text = str(value)
+                    if len(text) >= 16:
+                        return text
+    except Exception:
+        pass
+    return None
+
+
+def dir_get(path, params=None, timeout=15, retries=1, cache=True, browser=True):
+    """GET sur l'annuaire. Le serveur exige un UA navigateur et l'origine ome.tv.
+
+    Passe par un cache et un rythme : l'annuaire est derriere Cloudflare et
+    punit les rafales par un 429. Et si Python reste bloque, on emprunte le
+    Chrome du tracker qui, lui, passe."""
+    url = OMEDIR_BASE + path
+    if params:
+        clean = {k: v for k, v in params.items() if v not in (None, "", [])}
+        token = _dir_token()
+        if token and path.startswith("/users"):
+            clean["token"] = token
+        if clean:
+            url += "?" + urllib.parse.urlencode(clean, doseq=True)
+    if cache:
+        hit = DIR_CACHE.get(url)
+        if hit and time.time() - hit["at"] < 300:
+            return dict(hit["value"], cached=True)
+    last = {"ok": False, "status": None, "url": url, "error": "aucune tentative"}
+    for attempt in range(retries + 1):
+        _dir_wait()
+        req = urllib.request.Request(url, headers={
+            "User-Agent": UA, "Accept": "application/json",
+            "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8",
+            "Origin": "https://ome.tv", "Referer": "https://ome.tv/"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                value = {"ok": True, "status": resp.status, "url": url,
+                         "data": json.loads(resp.read(2_000_000)), "via": "python"}
+                if cache:
+                    DIR_CACHE[url] = {"at": time.time(), "value": value}
+                return value
+        except urllib.error.HTTPError as exc:
+            body = exc.read(400).decode("utf-8", "replace")
+            last = {"ok": False, "status": exc.code, "url": url,
+                    "error": body[:200]}
+            if exc.code in (429, 403, 503):
+                DIR_PACE["blocked_until"] = time.time() + 3 * (attempt + 1)
+                last["rate_limited"] = True
+                break
+            return last
+        except Exception as exc:
+            last = {"ok": False, "status": None, "url": url,
+                    "error": "%s: %s" % (type(exc).__name__, str(exc)[:80])}
+            if attempt < retries:
+                time.sleep(1.0 + attempt)
+                continue
+            return last
+    if browser and last.get("rate_limited"):
+        emprunt = cdp_fetch_json(url)
+        if emprunt.get("ok"):
+            value = {"ok": True, "status": 200, "url": url,
+                     "data": emprunt["data"], "via": "chrome"}
+            if cache:
+                DIR_CACHE[url] = {"at": time.time(), "value": value}
+            return value
+        last["browser_error"] = emprunt.get("error")
+        last["error"] = ("annuaire bloque par Cloudflare (429) et Chrome "
+                         "n'a pas rendu le JSON — patienter puis relancer")
+    return last
+
+
+AVATAR_UUID_RE = re.compile(
+    r"/uploads/users/([0-9a-f]{8})-?([0-9a-f]{4})-?([0-9a-f]{4})-?([0-9a-f]{4})-?([0-9a-f]{12})",
+    re.I)
+
+
+def uuid_from_avatar(url):
+    """Extrait l'identifiant interne d'un avatar d'annuaire, en hex 32."""
+    if not url:
+        return None
+    match = AVATAR_UUID_RE.search(str(url))
+    if not match:
+        return None
+    return "".join(match.groups()).lower()
+
+
+def uuid_from_userid(userid):
+    """Le UserId du lobby : 22 caracteres base64url = 16 octets = le meme id.
+
+    Renvoie (hex32, forme). hex32 est la cle de jointure avec UUID_INDEX.
+    """
+    uid = str(userid or "").strip().strip("{}").replace("-", "")
+    if re.fullmatch(r"[0-9a-fA-F]{32}", uid):
+        return uid.lower(), "uuid-texte"
+    if re.fullmatch(r"[A-Za-z0-9_-]{22}", str(userid or "").strip()):
+        raw = str(userid).strip()
+        try:
+            blob = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+        except Exception:
+            return None, None
+        if len(blob) == 16:
+            return blob.hex(), "base64url"
+    return None, None
+
+
+def uuid_index_users(users, persist=True):
+    """Range chaque profil sous son identifiant interne. Rend le nombre ajoute."""
+    added = 0
+    with UUID_LOCK:
+        for user in users:
+            key = uuid_from_avatar(user.get("croppedAvatar"))
+            if not key:
+                continue
+            if key in UUID_INDEX:
+                continue
+            UUID_INDEX[key] = {
+                "id": user.get("id"), "first": user.get("firstName"),
+                "last": user.get("lastName"), "age": user.get("age"),
+                "sex": user.get("sex"), "city": user.get("city"),
+                "country": user.get("country"), "premium": user.get("premium"),
+                "avatar": user.get("croppedAvatar"),
+                "profile": user.get("profile_path"),
+            }
+            added += 1
+        if len(UUID_INDEX) > UUID_MAX:
+            for key in list(UUID_INDEX)[:len(UUID_INDEX) - UUID_MAX]:
+                UUID_INDEX.pop(key, None)
+    if added and persist:
+        uuid_save()
+    return added
+
+
+def uuid_load():
+    try:
+        with open(UUID_PATH, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return 0
+    if isinstance(raw, dict):
+        with UUID_LOCK:
+            for key, value in raw.items():
+                if isinstance(value, dict) and re.fullmatch(r"[0-9a-f]{32}", key):
+                    UUID_INDEX[key] = value
+    return len(UUID_INDEX)
+
+
+def uuid_save():
+    try:
+        with UUID_LOCK:
+            snapshot = dict(UUID_INDEX)
+        atomic_json(UUID_PATH, snapshot)
+        return True
+    except Exception:
+        return False
+
+
+def peer_account(userid):
+    """Cherche le profil exact derriere le UserId du pair.
+
+    Deux issues seulement. Soit l'identifiant est deja dans l'index — on rend
+    le profil, c'est une identite. Soit il n'y est pas : absent de l'index, pas
+    inexistant dans la base. La difference est ecrite dans `status`.
+    """
+    key, form = uuid_from_userid(userid)
+    out = {"userid": userid or None, "uuid": key, "form": form,
+           "status": "sans-identifiant", "profile": None, "indexed": len(UUID_INDEX)}
+    if not key:
+        return out
+    with UUID_LOCK:
+        hit = UUID_INDEX.get(key)
+    if hit:
+        out["status"] = "exact"
+        out["profile"] = hit
+        out["why"] = "le UserId du lobby est l'identifiant du profil d'annuaire"
+    else:
+        out["status"] = "absent-index"
+        out["why"] = ("identifiant non indexe : balaie sa ville, l'index se remplit "
+                      "et la correspondance devient exacte")
+    return out
+
+
+uuid_load()
+
+
+def dir_users(limit=100, offset=0, city_id=None):
+    """Une page de l'annuaire.
+
+    Sans jeton, le serveur plafonne offset+limit a 150 (422 au-dela). C'est la
+    vraie profondeur anonyme : le filtre ville est donc ce qui rend un balayage
+    utile, pas la pagination."""
+    limit = max(1, min(150, int(limit)))
+    offset = max(0, int(offset))
+    if offset + limit > ANON_DEPTH:
+        limit = max(0, ANON_DEPTH - offset)
+    if limit <= 0:
+        return {"ok": False, "status": 422, "url": OMEDIR_BASE + "/users",
+                "error": "profondeur anonyme atteinte (%d)" % ANON_DEPTH,
+                "depth_exhausted": True}
+    res = dir_get("/users", {"limit": limit, "offset": offset, "city_id": city_id})
+    if not res["ok"]:
+        return res
+    users = (res["data"].get("users") or [])
+    indexed = uuid_index_users(users)
+    with DIR_LOCK:
+        for user in users:
+            city, cid = user.get("city"), user.get("cityId")
+            if city and cid and CITY_INDEX.get(city) != cid:
+                CITY_INDEX[city] = cid
+                DIR_PACE["city_dirty"] = True
+    res["users"] = users
+    res["count"] = len(users)
+    res["indexed"] = indexed
+    if DIR_PACE["city_dirty"]:
+        cities_save()
+    return res
+
+
+def dir_user(uid):
+    return dir_get("/users/" + urllib.parse.quote(str(uid)))
+
+
+def dir_photos(uid):
+    return dir_get("/users/%s/photos" % urllib.parse.quote(str(uid)))
+
+
+def index_cities(pages=3, per=50):
+    """Apprend la table ville -> cityId en lisant l'annuaire. Bornée."""
+    learned = {}
+    for page in range(max(0, pages)):
+        res = dir_users(limit=per, offset=page * per)
+        if not res.get("ok"):
+            return {"ok": False, "error": res.get("error"), "pages": page,
+                    "cities": dict(CITY_INDEX), "learned": learned}
+        for user in res.get("users") or []:
+            city, cid = user.get("city"), user.get("cityId")
+            if city and cid:
+                learned[city] = cid
+    return {"ok": True, "pages": pages, "total": len(CITY_INDEX),
+            "cities": dict(CITY_INDEX), "learned": learned}
+
+
+def _norm_city(name):
+    return re.sub(r"[^a-z]", "", (name or "").lower())
+
+
+def city_id_cached(name):
+    """Ville -> cityId sans toucher au reseau. Pour l'UI, qui ne doit rien attendre."""
+    target = _norm_city(name)
+    if not target:
+        return None
+    for city, cid in CITY_INDEX.items():
+        if _norm_city(city) == target:
+            return cid
+    return None
+
+
+def resolve_city(name, pages=3, per=50):
+    """Nom de ville -> cityId. Index d'abord, annuaire ensuite, borne."""
+    target = _norm_city(name)
+    if not target:
+        return None
+    for city, cid in CITY_INDEX.items():
+        if _norm_city(city) == target:
+            return cid
+    for page in range(max(0, pages)):
+        res = dir_users(limit=per, offset=page * per)
+        if not res.get("ok"):
+            break
+        for city, cid in CITY_INDEX.items():
+            if _norm_city(city) == target:
+                return cid
+    return None
+
+
+def dir_collect(city=None, cap=150, per=50):
+    """Ramasse jusqu'a `cap` profils, filtres par ville quand elle est connue.
+
+    La profondeur anonyme est de 150 : on prend les pages qui tiennent dedans et
+    on accepte de s'arreter avant le cap plutot que de manger un 422."""
+    city_id = None
+    if city:
+        city_id = resolve_city(city)
+    cap = max(1, min(int(cap), ANON_DEPTH))
+    per = max(1, min(int(per), ANON_DEPTH))
+    collected, seen, pages = [], set(), 0
+    offset = 0
+    while len(collected) < cap and offset < ANON_DEPTH and offset + per <= ANON_DEPTH:
+        res = dir_users(limit=per, offset=offset, city_id=city_id)
+        if not res.get("ok"):
+            if res.get("depth_exhausted"):
+                break
+            return {"ok": False, "error": res.get("error"), "users": collected,
+                    "city": city, "city_id": city_id, "status": res.get("status"),
+                    "via": res.get("via")}
+        batch = res.get("users") or []
+        pages += 1
+        if not batch:
+            break
+        for user in batch:
+            uid = user.get("id")
+            if uid in seen:
+                continue
+            seen.add(uid)
+            collected.append(user)
+            if len(collected) >= cap:
+                break
+        offset += per
+    return {"ok": True, "users": collected[:cap], "city": city, "city_id": city_id,
+            "pages": pages, "scanned": len(seen), "depth": ANON_DEPTH}
+
+
+def directory_search(name=None, city=None, cap=150, per=50, limit=40):
+    """Recherche par prenom + ville dans l'annuaire public.
+
+    L'API n'expose pas de filtre texte : on page la ville et on filtre en local.
+    Sans cityId valide le filtre est ignore et on balaie l'annuaire general."""
+    target = _norm_city(name)
+    bundle = dir_collect(city=city, cap=cap, per=per)
+    if not bundle.get("ok"):
+        return {"ok": False, "error": bundle.get("error"), "matches": [],
+                "scanned": 0, "city": city, "city_id": bundle.get("city_id")}
+    matches = []
+    for user in bundle.get("users") or []:
+        if target:
+            hay = _norm_city(user.get("firstName", "")) + _norm_city(user.get("lastName", ""))
+            if target not in hay:
+                continue
+        matches.append({
+            "id": user.get("id"), "first": user.get("firstName"),
+            "last": user.get("lastName"), "sex": user.get("sex"),
+            "age": user.get("age"), "city": user.get("city"),
+            "country": user.get("country"), "premium": user.get("premium"),
+            "photos": user.get("imageCount"), "avatar": user.get("croppedAvatar"),
+            "profile_path": user.get("profilePath") or user.get("profile_path"),
+            "url": "https://api.ometv.chat/api/v1/users/%s" % user.get("id"),
+        })
+        if len(matches) >= limit:
+            break
+    return {"ok": True, "matches": matches, "scanned": bundle.get("scanned"),
+            "city": city, "city_id": bundle.get("city_id"), "pages": bundle.get("pages"),
+            "name": name}
+
+
+def face_scan(target_dhash, city=None, cap=150, per=50, threshold=14, workers=6, limit=25):
+    """Cherche un visage dans l'annuaire OmeTV par empreinte perceptuelle.
+
+    Le filtre ville vient de l'IP du pair : c'est ce qui rend le balayage
+    supportable. Chaque avatar est decode en DC et hache ; on garde les
+    distances de Hamming sous le seuil. Un resultat n'est PAS une identite —
+    c'est une correspondance visuelle a ouvrir."""
+    if not target_dhash:
+        return {"ok": False, "error": "aucune empreinte de visage", "matches": []}
+    try:
+        target_bits = int(target_dhash, 16)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "empreinte invalide", "matches": []}
+
+    bundle = dir_collect(city=city, cap=cap, per=per)
+    if not bundle.get("ok"):
+        return {"ok": False, "error": bundle.get("error"), "matches": [],
+                "scanned": 0, "city": city, "city_id": bundle.get("city_id")}
+
+    pool = [u for u in bundle.get("users") or [] if u.get("croppedAvatar")]
+    results, checked, errors = [], 0, 0
+    queue = list(pool)
+    queue_lock = threading.Lock()
+
+    def worker():
+        nonlocal checked, errors
+        while True:
+            with queue_lock:
+                if not queue:
+                    return
+                user = queue.pop()
+            sig = avatar_dhash(user.get("croppedAvatar"))
+            with queue_lock:
+                checked += 1
+                if not sig.get("dhash"):
+                    errors += 1
+                    continue
+                try:
+                    distance = bin(target_bits ^ int(sig["dhash"], 16)).count("1")
+                except (TypeError, ValueError):
+                    errors += 1
+                    continue
+                if distance <= threshold:
+                    results.append({
+                        "distance": distance,
+                        "confidence": ("forte" if distance <= 6 else
+                                       "moyenne" if distance <= 10 else "faible"),
+                        "id": user.get("id"), "first": user.get("firstName"),
+                        "last": user.get("lastName"), "age": user.get("age"),
+                        "sex": user.get("sex"), "city": user.get("city"),
+                        "country": user.get("country"), "premium": user.get("premium"),
+                        "photos": user.get("imageCount"),
+                        "avatar": user.get("croppedAvatar"),
+                        "profile_path": user.get("profilePath") or user.get("profile_path"),
+                        "url": "https://api.ometv.chat/api/v1/users/%s/photos" % user.get("id"),
+                        "dhash": sig["dhash"],
+                    })
+
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, workers))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=120)
+
+    results.sort(key=lambda r: r["distance"])
+    return {"ok": True, "matches": results[:limit], "scanned": bundle.get("scanned"),
+            "compared": checked, "failed": errors, "city": city,
+            "city_id": bundle.get("city_id"), "threshold": threshold,
+            "target": target_dhash}
 
 
 # --------------------------------------------------------------------------- #
@@ -1872,6 +3408,20 @@ class PlainLog:
             self.frames, self.keys, self.peer, self.provider, self.seen = [], {}, {}, {}, set()
             self.own = {"UserId": None}
 
+    def new_peer(self):
+        """Le pair a change : on jette ce qui lui appartenait, on garde le notre.
+
+        Sans ca, le UserId de l'ancien resterait dans le snapshot et la fiche
+        du nouveau demarrerait avec l'identite du precedent.
+        """
+        with self.lock:
+            self.frames = []
+            self.keys = {}
+            self.peer = {}
+            self.provider = {}
+            self.seen.clear()
+            self.own.setdefault("UserId", None)
+
 
 PLAIN = PlainLog()
 
@@ -1981,6 +3531,286 @@ def local_time(tz, lon=None):
         return None
 
 
+CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def is_cgnat(ip):
+    """100.64/10 : espace partage des operateurs. Signature du 4G/5G."""
+    try:
+        return ipaddress.ip_address(ip) in CGNAT_NET
+    except ValueError:
+        return False
+
+
+ACCESS_KINDS = {
+    "lan": "reseau local derriere une box",
+    "cellular": "cellulaire",
+    "vpn": "VPN / proxy",
+    "datacenter": "datacenter / hebergement",
+    "direct": "acces direct sans LAN visible",
+    "unknown": "inconnu",
+}
+
+
+def access_block(session, connections):
+    """Comment son appareil entre sur le reseau - pas avec quel compte.
+
+    Trois couches, trois preuves : les candidats ICE disent s'il y a un LAN
+    derriere lui, la geoloc IP dit si c'est un operateur mobile, un hebergeur
+    ou un proxy, et la paire selectionnee dit si le chemin est direct ou
+    relaye. Ce que ca ne peut pas dire : Wi-Fi contre Ethernet - le pair ne
+    transmet jamais le type de son interface.
+    """
+    peer = session.get("peer") or {}
+    remote = peer.get("remote") or {}
+    cands = [c for c in (session.get("candidates") or [])
+             if isinstance(c, dict) and str(c.get("origin") or "").startswith("remote")]
+
+    counts = {"host": 0, "srflx": 0, "relay": 0, "prflx": 0, "other": 0}
+    lan_seen, wan_host, relay_seen = [], [], []
+    for c in cands:
+        ctype = (c.get("type") or "").lower()
+        if ctype in counts:
+            counts[ctype] += 1
+        elif ctype and ctype != "connection":
+            counts["other"] += 1
+        scope = c.get("scope")
+        if ctype == "host":
+            if scope in ("lan", "mdns"):
+                lan_seen.append(c.get("address"))
+            elif scope == "wan":
+                wan_host.append(c.get("address"))
+        elif ctype == "relay" and c.get("address"):
+            relay_seen.append(c.get("address"))
+
+    conn = (connections or [{}])[0]
+    mobile = conn.get("mobile")
+    proxy = conn.get("proxy")
+    hosting = conn.get("hosting")
+    isp = conn.get("isp") or conn.get("org") or ""
+    carrier = conn.get("as_holder") or conn.get("as") or isp
+    public_ip = conn.get("ip")
+    cgnat = bool(public_ip and is_cgnat(public_ip))
+
+    selected_type = (remote.get("candidate_type") or "").lower() or None
+    selected = {"type": selected_type, "protocol": remote.get("protocol"),
+                "port": remote.get("port"), "relay": remote.get("relay"),
+                "relay_protocol": remote.get("relay_protocol")}
+
+    evidence = []
+    if lan_seen:
+        evidence.append("candidat host LAN annonce par sa machine (%s)"
+                        % ", ".join(str(x) for x in lan_seen[:2]))
+    elif counts["host"] == 0 and cands:
+        evidence.append("aucun candidat host : pas de reseau local expose")
+    if counts["srflx"]:
+        evidence.append("%d candidat(s) srflx : NAT traverse" % counts["srflx"])
+    if wan_host:
+        evidence.append("host candidate sur IP publique (%s) : machine directement "
+                        "sur Internet ou IPv6" % ", ".join(str(x) for x in wan_host[:2]))
+    if cgnat:
+        evidence.append("adresse srflx dans 100.64/10 : CGNAT operateur")
+    if selected_type == "relay" or relay_seen:
+        relay = selected.get("relay") or (relay_seen[0] if relay_seen else None)
+        evidence.append("chemin relaye par TURN%s : NAT strict ou reseau mobile"
+                        % ((" (%s)" % relay) if relay else ""))
+    if mobile is True:
+        evidence.append("base geo : adresse mobile (%s)" % (carrier or "operateur non nomme"))
+    elif mobile is False:
+        evidence.append("base geo : adresse non mobile")
+    if proxy is True:
+        evidence.append("base geo : proxy / VPN declare")
+    if hosting is True:
+        evidence.append("base geo : bloc heberge (datacenter, VPS)")
+    if carrier:
+        evidence.append("reseau de sortie : %s" % carrier)
+    if selected_type:
+        evidence.append("paire active : %s%s%s" % (
+            selected_type,
+            " / " + selected["protocol"] if selected.get("protocol") else "",
+            " port %s" % selected["port"] if selected.get("port") else ""))
+
+    if hosting:
+        kind, conf = "datacenter", "fiable"
+    elif proxy:
+        kind, conf = "vpn", "fiable"
+    elif mobile:
+        kind, conf = "cellular", "probable"
+    elif lan_seen or wan_host:
+        kind, conf = "lan", "probable"
+    elif counts["srflx"] or counts["relay"]:
+        kind, conf = "direct", "faible"
+    else:
+        kind, conf = "unknown", "inconnue"
+
+    label = ACCESS_KINDS[kind]
+    if kind == "cellular" and lan_seen:
+        label += " avec partage de connexion (hotspot ou box 4G)"
+    elif kind == "lan":
+        label += " - Wi-Fi ou Ethernet"
+
+    return {
+        "kind": kind, "label": label, "confidence": conf,
+        "selected": selected, "candidates": counts,
+        "lan": lan_seen[0] if lan_seen else None,
+        "lan_all": lan_seen[:4], "public_ip": public_ip,
+        "carrier": carrier or None, "isp": isp or None,
+        "cgnat": cgnat, "mobile": mobile, "proxy": proxy, "hosting": hosting,
+        "relay_used": bool(selected_type == "relay" or relay_seen),
+        "evidence": evidence[:8],
+        "note": ("Wi-Fi et Ethernet ne se distinguent pas : le type d'interface "
+                 "ne quitte jamais l'appareil du pair."),
+    }
+
+
+BOX_BRANDS = (
+    ("livebox", "Livebox (Orange)"),
+    ("orange", "Livebox (Orange)"),
+    ("freebox", "Freebox (Free)"),
+    ("free", "Freebox (Free)"),
+    ("numericable", "LaBox (Numericable/SFR)"),
+    ("sfr", "Box SFR"),
+    ("bouygues", "Bbox (Bouygues)"),
+    ("bbox", "Bbox (Bouygues)"),
+    ("sky", "Sky Hub"),
+    ("virgin", "Virgin Media Hub"),
+    ("xfinity", "Xfinity Gateway"),
+    ("comcast", "Xfinity Gateway"),
+    ("vodafone", "Vodafone Station"),
+    ("telekom", "Telekom Speedport"),
+    ("movistar", "Movistar Router"),
+    ("proximus", "Proximus B-box"),
+    ("ziggo", "Ziggo Connect Box"),
+    ("kpn", "KPN Box"),
+    ("telenet", "Telenet Wi-Free box"),
+)
+
+
+def guess_box(*texts):
+    """Marque de box deduite du FAI ou du PTR. Une deduction, pas une lecture."""
+    blob = " ".join(str(t or "").lower() for t in texts)
+    for needle, brand in BOX_BRANDS:
+        if needle in blob:
+            return brand
+    return None
+
+
+def device_block(session, connections, account=None):
+    """Appareil, box, identite : ce que la connexion porte vraiment.
+
+    Trois niveaux de preuve, jamais melanges :
+    - IP LAN de l'appareil : candidate host, ou raddr d'un srflx (sa machine
+      vue par son propre STUN) ;
+    - IP publique : le srflx, c'est-a-dire la sortie de sa box ;
+    - le reste (passerelle, marque de box) : deduit du sous-reseau et du FAI.
+    L'email n'est transmis par aucune trame : il est ecrit "non transmis",
+    pas devine."""
+    peer = session.get("peer") or {}
+    remote = peer.get("remote") or {}
+    cands = [c for c in (session.get("candidates") or [])
+             if isinstance(c, dict) and str(c.get("origin") or "").startswith("remote")]
+
+    lan_ips, v6, ports = [], [], set()
+    mdns = None
+    for c in cands:
+        addr = c.get("address") or ""
+        if c.get("type") == "host":
+            if c.get("scope") == "lan":
+                lan_ips.append(addr)
+            elif c.get("scope") == "mdns":
+                mdns = mdns or addr
+        if ":" in addr and valid_ip(addr.split("%")[0]):
+            v6.append(addr)
+        if c.get("port"):
+            ports.add(int(c["port"]))
+    if not lan_ips:
+        # le srflx porte parfois l'adresse locale que le STUN du pair a vue
+        for c in cands:
+            if c.get("type") == "srflx":
+                ra = c.get("related_address")
+                if ra and valid_ip(ra) and is_private_ip(ra):
+                    lan_ips.append(ra)
+
+    device_ip = lan_ips[0] if lan_ips else None
+    gateway = None
+    if device_ip:
+        try:
+            net = ipaddress.ip_network(device_ip + "/24", strict=False)
+            candidate = str(net.network_address + 1)
+            if candidate != device_ip:
+                gateway = [candidate]
+        except ValueError:
+            pass
+
+    conn = (connections or [{}])[0]
+    public_ip = conn.get("ip")
+    rdns = conn.get("rdns")
+    isp = conn.get("isp") or conn.get("org")
+    carrier = conn.get("as_holder") or conn.get("as") or isp
+    brand = guess_box(isp, conn.get("org"), rdns, carrier)
+    residential = None
+    if rdns:
+        low = str(rdns).lower()
+        if any(k in low for k in ("abo.", "dynamic", "pool", "client", "dhcp", "adsl", "ftth")):
+            residential = "ligne residentielle probable (PTR dynamique)"
+
+    identity = {}
+    if isinstance(account, dict) and account.get("status") == "exact":
+        prof = account.get("profile") or {}
+        identity = {"first": prof.get("first"), "last": prof.get("last"),
+                    "age": prof.get("age"), "gender": prof.get("gender"),
+                    "city": prof.get("city"), "country": prof.get("country"),
+                    "profile": prof.get("url") or prof.get("profile_path"),
+                    "source": "profil d'annuaire joint par UserId"}
+
+    evidence = []
+    if device_ip:
+        evidence.append("IP LAN de son appareil : %s (candidate host)" % device_ip)
+    elif mdns:
+        evidence.append("IP LAN masquee par Chrome : %s (mDNS)" % mdns)
+    else:
+        evidence.append("IP LAN non transmise : aucun host candidate")
+    if public_ip:
+        evidence.append("IP publique de sa box : %s" % public_ip)
+    if rdns:
+        evidence.append("PTR de la sortie : %s%s"
+                        % (rdns, (" - %s" % residential) if residential else ""))
+    if carrier:
+        evidence.append("operateur : %s" % carrier)
+    if brand:
+        evidence.append("box probable : %s (deduit du FAI/PTR)" % brand)
+    if gateway:
+        evidence.append("passerelle probable : %s (sous-reseau /24 de son IP LAN)" % gateway[0])
+    if v6:
+        evidence.append("IPv6 annoncee : %s" % ", ".join(v6[:2]))
+
+    summary_bits = [device_ip or mdns or "appareil inconnu", brand or carrier or "box inconnue",
+                    public_ip or "IP publique inconnue"]
+    return {
+        "device_ip": device_ip,
+        "device_ip_all": lan_ips[:4],
+        "mdns": mdns,
+        "ipv6": v6[:4],
+        "ports": sorted(ports)[:8],
+        "gateway_guess": gateway,
+        "public_ip": public_ip,
+        "ptr": rdns,
+        "residential": residential,
+        "isp": isp,
+        "carrier": carrier,
+        "box_brand": brand,
+        "mobile": conn.get("mobile"),
+        "identity": identity,
+        "email": {"value": None, "status": "non transmis",
+                  "note": ("aucune trame OmeTV ne porte l'email ; le profil "
+                           "d'annuaire joint donne nom et ville, jamais la boite mail")},
+        "summary": " - ".join(summary_bits),
+        "evidence": evidence[:8],
+        "note": ("SSID Wi-Fi, modele de box et email ne quittent jamais son "
+                 "appareil : ils sont ecrits non transmis, pas devines."),
+    }
+
+
 def build_dossier(sid, session, all_sessions):
     """La fiche de la personne en face, et rien d'autre.
 
@@ -1988,7 +3818,8 @@ def build_dossier(sid, session, all_sessions):
     pas de stats de lien, pas de bruit navigateur. Ce qui reste est ce qui la
     decrit, avec pour chaque champ la source et le niveau de certitude."""
     peer = session.get("peer") or {}
-    ips = list(peer.get("peer_ips") or session.get("peer_ips") or [])
+    ips = [ip for ip in (peer.get("peer_ips") or session.get("peer_ips") or [])
+           if ip and not is_private_ip(ip)]
     fore = session.get("forensics") or {}
     dossier = {
         "session": sid,
@@ -2049,6 +3880,9 @@ def build_dossier(sid, session, all_sessions):
         for lead in (email.get("leads") or []):
             dossier["emails"].append(dict(lead, ip=ip))
 
+    # comment son appareil entre sur le reseau : LAN, mobile, VPN, datacenter
+    dossier["access"] = access_block(session, dossier["connections"])
+
     # chaine identite : nom saisi -> boites plausibles ; pseudo -> plateformes
     report = session.get("identity_report") or {}
     for hit in (report.get("verified") or []):
@@ -2079,9 +3913,90 @@ def build_dossier(sid, session, all_sessions):
         "fai": "fiable" if any(c.get("isp") for c in dossier["connections"]) else "inconnu",
         "heure_locale": "deduite du fuseau" if any(c.get("local_time") for c in dossier["connections"]) else "inconnue",
         "visage": "capture" if dossier["best_frame"] else "aucune frame nette",
-        "email_personnel": "impossible par le reseau — voir chaine visage",
-        "compte": "aucun compte OmeTV — chat invite",
+        "email_personnel": "impossible par le reseau - voir chaine visage",
+        "compte": "non resolu - pas encore de UserId pair",
+        "acces_reseau": "%s - %s" % (dossier["access"]["label"],
+                                     dossier["access"]["confidence"]),
     }
+
+    # moyen de connexion : frames en clair, declaration manuelle, annuaire
+    plain_snapshot = PLAIN.snapshot()
+    if plain_snapshot.get("peer"):
+        for label, value in plain_snapshot["peer"].items():
+            if label.startswith("_"):
+                continue
+            if label == "UserId" and not session.get("peer_userid"):
+                session["peer_userid"] = value
+    session["peer_userid"] = session.get("peer_userid") or plain_snapshot["peer"].get("UserId")
+    dossier["login"] = login_block(session, plain_snapshot)
+    dossier["email_report"] = session.get("email_report")
+    dossier["email"] = session.get("email")
+
+    # le compte, par jointure d'identifiant : UserId du lobby -> profil d'annuaire
+    fresh_account = peer_account(session.get("peer_userid"))
+    previous = session.get("account") or {}
+    if previous.get("status") == "exact" and fresh_account.get("status") != "exact":
+        # le profil resolu reste valable meme si l'index a tourne depuis
+        fresh_account = previous
+    elif previous.get("scan"):
+        fresh_account["scan"] = previous["scan"]
+    dossier["account"] = fresh_account
+
+    # appareil, box, identite : ce que la connexion porte, preuve par preuve
+    dossier["device"] = device_block(session, dossier["connections"], fresh_account)
+    dossier["confidence"]["appareil"] = dossier["device"]["summary"]
+
+    # annuaire OmeTV : la couche profil publique, et la chasse au visage
+    dossier["directory"] = {
+        "base": OMEDIR_BASE,
+        "depth": ANON_DEPTH,
+        "cities_known": len(CITY_INDEX),
+        "uuids_indexed": len(UUID_INDEX),
+        "city_id": city_id_cached(dossier["connections"][0].get("city"))
+        if dossier["connections"] else None,
+        "hunt": session.get("face_hunt"),
+        "hunt_pending": bool(session.get("face_hunt_pending")),
+        "hunt_error": session.get("face_hunt_error"),
+    }
+
+    # ce que la couche compte apporte au niveau de certitude
+    login = dossier["login"] or {}
+    account = dossier["account"] or {}
+    if account.get("status") == "exact":
+        prof = account.get("profile") or {}
+        dossier["confidence"]["compte"] = "certaine — profil %s (%s %s, %s)" % (
+            prof.get("id"), prof.get("first") or "", prof.get("last") or "",
+            prof.get("city") or "ville inconnue")
+        # Le UserId n'est pas du bruit : c'est la cle du profil. Quand la
+        # jointure est faite, l'analyse de forme doit le dire au lieu de
+        # conclure "purement aleatoire".
+        analysis = login.get("userid_analysis") or {}
+        if analysis and analysis.get("note"):
+            analysis["note"] = ("cet identifiant est celui du profil d'annuaire "
+                                "#%s — la jointure est exacte" % prof.get("id"))
+        if not login.get("declared") and not login.get("detected_providers"):
+            login["active_provider"] = "account"
+            login["active_label"] = "Compte enregistre #%s" % prof.get("id")
+            login["evidence"] = ("UserId du lobby = identifiant du profil ; le provider "
+                                 "de connexion lui-meme n'est pas transmis")
+            if prof.get("profile"):
+                # les pivots "invite" ne tiennent plus : le compte est trouve
+                login["pivots"] = [{"name": "profil OmeTV",
+                                    "url": "https://ome.tv" + prof["profile"],
+                                    "note": "fiche publique, jointure exacte"}]
+    elif account.get("userid"):
+        dossier["confidence"]["compte"] = (
+            "identifiant du pair connu (%s) — profil pas encore indexe, "
+            "lance la resolution" % account.get("userid"))
+    elif login.get("declared"):
+        dossier["confidence"]["compte"] = "moyen de connexion declare : %s" % login.get(
+            "active_label")
+    elif login.get("detected_providers"):
+        dossier["confidence"]["compte"] = "provider vu dans les frames en clair"
+    if session.get("peer_userid"):
+        analysis = login.get("userid_analysis") or {}
+        if analysis.get("kind") == "uuid" and analysis.get("version") == 1:
+            dossier["confidence"]["compte"] = "UUID v1 — horodatage et MAC lisibles"
     return dossier
 
 
@@ -2098,6 +4013,12 @@ class Store:
         self.audio = []
         self.notes = []
         self.orphans = []
+        # page d'onglet -> session courante. Un skip remplace cette valeur et
+        # ferme la precedente : plus de fiche fantome de l'ancien pair.
+        self.pages = {}
+        # ancien identifiant de PC -> nouvelle session, quand un skip reutilise
+        # le meme RTCPeerConnection.
+        self.alias = {}
         self.path = os.path.join(DIRS["sessions"], "state.json")
         self._load()
 
@@ -2107,12 +4028,19 @@ class Store:
         self.frames = data.get("frames", [])
         self.audio = data.get("audio", [])
         self.notes = data.get("notes", [])
+        self.pages = data.get("pages", {}) or {}
+        # au redemarrage, une session "vivante" sans page connue reste vivante :
+        # on ne ferme que ce qui a ete ferme explicitement.
+        for sid, page in list(self.pages.items()):
+            if sid not in self.sessions:
+                self.pages.pop(sid, None)
 
     def save(self):
         with self.lock:
             atomic_json(self.path, {
                 "sessions": self.sessions, "frames": self.frames,
-                "audio": self.audio, "notes": self.notes, "saved": now_iso(),
+                "audio": self.audio, "notes": self.notes,
+                "pages": self.pages, "saved": now_iso(),
             })
 
     def touch(self, sid):
@@ -2125,6 +4053,85 @@ class Store:
             session["updated"] = now_iso()
             return session
 
+    # -- cycle de vie : un skip ferme l'ancien pair -----------------------
+    def current_sid(self, sid):
+        """Traduit un identifiant de PC en session courante (alias de skip)."""
+        with self.lock:
+            seen = 0
+            while sid in self.alias and seen < 8:
+                sid = self.alias[sid]
+                seen += 1
+            return sid
+
+    def cancelled(self, sid):
+        """Le travail de fond doit-il s'arreter pour cette session ?"""
+        with self.lock:
+            session = self.sessions.get(sid)
+            if not session:
+                return True
+            return bool(session.get("cancelled") or session.get("closed_at"))
+
+    def close_session(self, sid, reason="skip"):
+        with self.lock:
+            session = self.sessions.get(sid)
+            if not session or session.get("closed_at"):
+                return False
+            session["closed_at"] = now_iso()
+            session["closed_reason"] = reason
+            session["cancelled"] = True
+            session["closed"] = True
+            for page, current in list(self.pages.items()):
+                if current == sid:
+                    self.pages.pop(page, None)
+            return True
+
+    def activate(self, sid, page=None):
+        """Fait de `sid` la session courante de l'onglet, ferme la precedente.
+
+        C'est le point unique qui traduit "il a skip" : des qu'une session
+        differente arrive pour la meme page, l'ancienne est fermee et son
+        travail de fond est annule.
+        """
+        with self.lock:
+            existing = self.sessions.get(sid)
+            if existing and existing.get("closed_at"):
+                # trame tardive d'un pair deja skippe : on l'archive, on ne
+                # remet pas sa fiche au premier plan.
+                return existing
+            if page:
+                previous = self.pages.get(page)
+                if previous and previous != sid:
+                    if self.close_session(previous, "skip"):
+                        PLAIN.new_peer()
+                self.pages[page] = sid
+            session = self.touch(sid)
+            session.pop("closed_at", None)
+            session.pop("closed_reason", None)
+            session["closed"] = False
+            session["cancelled"] = False
+            return session
+
+    def _rotate_on_new_peer(self, sid, page, signature):
+        """Meme PC, autre pair : nouvelle session, l'ancienne fermee."""
+        with self.lock:
+            base = sid.split("~")[0][:48]
+            count = 1
+            for known in self.sessions:
+                if known.startswith(base + "~"):
+                    tail = known[len(base) + 1:]
+                    if tail.isdigit():
+                        count = max(count, int(tail))
+            count += 1
+            new_sid = "%s~%d" % (base, count)
+            self.close_session(sid, "skip")
+            PLAIN.new_peer()
+            if page:
+                self.pages[page] = new_sid
+            session = self.touch(new_sid)
+            session["sig_key"] = signature
+            session["replaces"] = sid
+            return new_sid
+
     def add_candidate(self, sid, cand):
         with self.lock:
             session = self.touch(sid)
@@ -2135,13 +4142,16 @@ class Store:
             session["candidates"].append(cand)
             remote = cand.get("origin", "").startswith("remote")
             bucket = session["peer_ips"] if remote else session["local_ips"]
-            if cand.get("ip") and cand["ip"] not in bucket:
+            ip = cand.get("ip")
+            # Une IP LAN n'est pas une sortie publique : elle vit dans les
+            # candidats (bloc appareil), pas dans la liste des IP du pair.
+            if ip and ip not in bucket and not (remote and is_private_ip(ip)):
                 ours = set(session["local_ips"]) | {GEO.self_ip}
-                if remote and cand["ip"] in ours:
+                if remote and ip in ours:
                     return True
-                bucket.append(cand["ip"])
+                bucket.append(ip)
                 if remote:
-                    INTEL.ensure(cand["ip"])
+                    INTEL.ensure(ip)
             session["fingerprint"] = session_fingerprint(session["candidates"])
             self.save()
             return True
@@ -2275,16 +4285,159 @@ class Store:
             report = {"error": "%s: %s" % (type(exc).__name__, exc), "summary": {},
                       "platforms": [], "verified": [], "checked": [], "candidates": []}
         with self.lock:
+            if self.cancelled(sid):
+                return
             session = self.touch(sid)
             session["identity_report"] = report
             session.pop("identity_report_pending", None)
             self.save()
 
+    # -- moyen de connexion ------------------------------------------------
+    def set_provider(self, sid, provider=None, name=None, email=None, username=None):
+        """Declare le moyen de connexion du pair et ouvre les pivots.
+
+        Rien n'est devine : `provider` vient soit d'une frame en clair, soit de
+        la main de killywilly apres reverse image. La fonction ne fait que
+        deriver les portes correspondantes."""
+        sid = str(sid or "default")[:64]
+        provider = (provider or "").strip().lower() or None
+        if provider and provider not in PROVIDERS:
+            return {"ok": False, "error": "provider inconnu", "connus": sorted(PROVIDERS)}
+        declaration = None
+        if provider:
+            declaration = {"provider": provider,
+                           "label": PROVIDERS[provider]["label"],
+                           "name": (name or "").strip() or None,
+                           "email": (email or "").strip().lower() or None,
+                           "username": (username or "").strip().lstrip("@") or None,
+                           "source": "saisie",
+                           "ts": now_iso()}
+        with self.lock:
+            session = self.touch(sid)
+            if declaration:
+                session["provider"] = declaration
+            else:
+                session.pop("provider", None)
+            if declaration and declaration.get("username"):
+                session["pseudo"] = declaration["username"]
+            self.save()
+        blocking = declaration or {}
+        pivots = provider_pivots(blocking.get("provider"),
+                                 name=blocking.get("name"),
+                                 email=blocking.get("email"),
+                                 username=blocking.get("username"))
+        return {"ok": True, "session": sid, "provider": declaration, "pivots": pivots}
+
+    def set_email(self, sid, email):
+        """Lance la chaine mail en fond : Gravatar, SMTP, EmailRep."""
+        sid = str(sid or "default")[:64]
+        email = (email or "").strip().lower()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", email):
+            return {"ok": False, "error": "email invalide"}
+        with self.lock:
+            session = self.touch(sid)
+            session["email"] = email
+            session["email_pending"] = True
+            self.save()
+        threading.Thread(target=self._resolve_email, args=(sid, email), daemon=True).start()
+        return {"ok": True, "session": sid, "email": email, "pending": True}
+
+    def _resolve_email(self, sid, email):
+        try:
+            chain = email_chain(email)
+        except Exception as exc:
+            chain = {"error": "%s: %s" % (type(exc).__name__, exc), "email": email}
+        with self.lock:
+            if self.cancelled(sid):
+                return
+            session = self.touch(sid)
+            session["email_report"] = chain
+            session.pop("email_pending", None)
+            self.save()
+
+    def find_account(self, sid, city=None, cap=150):
+        """Remplit l'index d'identifiants avec sa ville, puis re-resout le compte.
+
+        La jointure est l'identifiant, pas le visage : si le UserId du pair est
+        dans l'index apres le balayage, le profil est le sien, sans ambiguite.
+        """
+        sid = str(sid or "default")[:64]
+        with self.lock:
+            session = self.touch(sid)
+            dossier = build_dossier(sid, session, self.sessions)
+            userid = dossier.get("login", {}).get("peer_userid")
+        wanted = city
+        if not wanted:
+            conns = dossier.get("connections") or []
+            wanted = conns[0].get("city") if conns else None
+        before = len(UUID_INDEX)
+        scan = dir_collect(city=wanted, cap=min(int(cap or 150), ANON_DEPTH))
+        after = len(UUID_INDEX)
+        account = peer_account(userid)
+        account["scan"] = {"city": wanted, "ok": scan.get("ok"),
+                           "scanned": scan.get("scanned"),
+                           "error": scan.get("error"),
+                           "indexed_before": before, "indexed_after": after}
+        with self.lock:
+            if self.cancelled(sid):
+                # l'ancien pair a ete skippe pendant le balayage : resultat perime
+                return {"ok": False, "error": "session fermee (skip)", "status": "skip"}
+            session["account"] = account
+            self.save()
+        return account
+
+    def start_face_hunt(self, sid, city=None, cap=400, threshold=14):
+        """Cherche le visage du pair dans l'annuaire public, en fond."""
+        sid = str(sid or "default")[:64]
+        with self.lock:
+            session = self.touch(sid)
+            dossier = build_dossier(sid, session, self.sessions)
+            target = dossier.get("dhash")
+            if not target:
+                session["face_hunt_error"] = ("aucune frame nette a comparer — "
+                                              "la capture doit tourner pendant le match")
+                self.save()
+                return {"ok": False,
+                        "error": session["face_hunt_error"]}
+            if session.get("face_hunt_pending"):
+                return {"ok": False, "error": "recherche deja en cours"}
+            session["face_hunt_pending"] = True
+            session.pop("face_hunt_error", None)
+            self.save()
+        threading.Thread(target=self._face_hunt_worker,
+                         args=(sid, target, city, cap, threshold), daemon=True).start()
+        return {"ok": True, "session": sid, "dhash": target, "city": city,
+                "cap": cap, "pending": True}
+
+    def _face_hunt_worker(self, sid, target, city, cap, threshold):
+        try:
+            result = face_scan(target, city=city, cap=cap, threshold=threshold)
+        except Exception as exc:
+            result = {"ok": False, "matches": [], "scanned": 0,
+                      "error": "%s: %s" % (type(exc).__name__, exc)}
+        with self.lock:
+            if self.cancelled(sid):
+                return
+            session = self.touch(sid)
+            session["face_hunt"] = result
+            session.pop("face_hunt_pending", None)
+            if not result.get("ok"):
+                session["face_hunt_error"] = result.get("error") or "balayage echoue"
+            else:
+                session.pop("face_hunt_error", None)
+            self.save()
+
     def add(self, payload):
         ptype = payload.get("type")
         data = payload.get("data") or {}
-        sid = str(data.get("id") or payload.get("id") or "default")[:64]
+        page = payload.get("page") or None
+        raw_sid = str(data.get("id") or payload.get("id") or "default")[:64]
         with self.lock:
+            sid = self.current_sid(raw_sid)
+            if page and ptype in ("pc", "sdp"):
+                # une nouvelle session pour cet onglet = l'ancien pair a skippe
+                self.activate(sid, page)
+                sid = self.current_sid(raw_sid)
             if ptype == "pc":
                 session = self.touch(sid)
                 config = data.get("config") or {}
@@ -2308,14 +4461,27 @@ class Store:
                 added = self.add_candidate(sid, cand)
                 return {"ok": True, "added": added, "session": sid}
             if ptype == "sdp":
-                parsed = parse_sdp(data.get("sdp", ""), data.get("origin", "remote"))
+                sdp = data.get("sdp") or ""
+                origin = data.get("origin", "remote")
+                remote = origin.startswith("remote")
+                if remote:
+                    sig = sdp_signature(sdp)
+                    session = self.touch(sid)
+                    if sig and not session.get("sig_key"):
+                        session["sig_key"] = sig
+                    elif sig and sig != session["sig_key"]:
+                        # meme PC, autre empreinte DTLS/ufrag : c'est quelqu'un d'autre
+                        sid = self._rotate_on_new_peer(sid, page, sig)
+                        self.alias[raw_sid] = sid
+                        session = self.touch(sid)
+                parsed = parse_sdp(sdp, origin)
                 for cand in parsed:
                     self.add_candidate(sid, cand)
                 session = self.touch(sid)
                 session["sdp"].append({"kind": data.get("kind"), "ts": now_iso(),
-                                       "preview": (data.get("sdp") or "")[:4000]})
-                if (data.get("origin") or "remote").startswith("remote"):
-                    self._peer_signaling(session, data.get("sdp") or "")
+                                       "preview": sdp[:4000]})
+                if remote:
+                    self._peer_signaling(session, sdp)
                 self.save()
                 return {"ok": True, "parsed": len(parsed), "session": sid}
             if ptype == "pc":
@@ -2337,6 +4503,7 @@ class Store:
         return {"ok": False, "reason": "type inconnu"}
 
     def add_frame(self, sid, data_url, label):
+        sid = self.current_sid(str(sid or "default")[:64])
         header, _, b64 = data_url.partition(",")
         if not b64:
             return {"ok": False, "reason": "dataurl vide"}
@@ -2396,6 +4563,8 @@ class Store:
         except Exception as exc:
             result = {"engines": [], "error": "%s: %s" % (type(exc).__name__, exc)}
         with self.lock:
+            if self.cancelled(sid):
+                return
             session = self.touch(sid)
             session.setdefault("reverse", []).append({
                 "file": os.path.basename(path),
@@ -2407,6 +4576,7 @@ class Store:
             self.save()
 
     def add_audio(self, sid, data_url, n):
+        sid = self.current_sid(str(sid or "default")[:64])
         header, _, b64 = data_url.partition(",")
         if not b64:
             return {"ok": False, "reason": "vide"}
@@ -2451,7 +4621,11 @@ class Store:
             "audio": self.audio[-20:], "notes": self.notes[-50:],
             "autoinject": AUTO.status_json(),
             "intel_pending": INTEL.snapshot()["pending"],
-            "counts": {"sessions": len(sessions), "frames": len(self.frames),
+            "counts": {"sessions": len([s for s in sessions.values()
+                                        if not s.get("closed_at")]),
+                       "archived": len([s for s in sessions.values()
+                                        if s.get("closed_at")]),
+                       "frames": len(self.frames),
                        "audio": len(self.audio)},
         }
 
@@ -2487,10 +4661,22 @@ class Store:
                  "<div class=k>version</div><div>%s</div>" % VERSION,
                  "<div class=k>ip publique locale</div><div>%s</div>" % html_esc(GEO.self_ip or "inconnue"),
                  "<div class=k>sessions</div><div>%d</div>" % snap["counts"]["sessions"],
+                 "<div class=k>sessions archivees (skip)</div><div>%d</div>" % snap["counts"].get("archived", 0),
                  "<div class=k>frames</div><div>%d</div>" % snap["counts"]["frames"],
                  "</div>"]
+        def _has_file(session):
+            d = session.get("dossier") or {}
+            login = d.get("login") or {}
+            ident = d.get("identity") or {}
+            account = d.get("account") or {}
+            return bool(d.get("connections") or d.get("frames") or login.get("declared")
+                        or login.get("detected_providers") or login.get("peer_userid")
+                        or ident.get("first") or ident.get("last") or ident.get("pseudo")
+                        or account.get("userid")
+                        or (d.get("directory") or {}).get("hunt"))
+
         dossiers = [(sid, s.get("dossier") or {}) for sid, s in snap["sessions"].items()
-                    if (s.get("dossier") or {}).get("connections") or (s.get("dossier") or {}).get("frames")]
+                    if _has_file(s)]
         for sid, d in dossiers:
             parts.append("<h2>personne en face — %s</h2>" % html_esc(sid))
             best = d.get("best_frame")
@@ -2511,11 +4697,184 @@ class Store:
                     ("codecs", ", ".join(d.get("codecs") or []) or None),
                     ("video", ("%sx%s @ %s fps" % (d["video"].get("width"), d["video"].get("height"),
                                                    d["video"].get("fps"))) if d.get("video") else None)]
+            srow = snap["sessions"].get(sid) or {}
+            if srow.get("closed_at"):
+                head.append(("statut", "ferme (skip) le %s" % str(srow.get("closed_at"))[11:19]))
             parts.append("<div class=grid>")
             for key, val in head:
                 if val not in (None, "", "None"):
                     parts.append("<div class=k>%s</div><div>%s</div>" % (key, html_esc(val)))
             parts.append("</div>")
+
+            # appareil, box, identite : ce que la connexion porte
+            dev = d.get("device") or {}
+            if dev.get("summary"):
+                parts.append("<h3>appareil et box</h3><div class=grid>")
+                did = dev.get("identity") or {}
+                rows = [("IP de l'appareil", dev.get("device_ip")),
+                        ("mDNS", dev.get("mdns")),
+                        ("IPv6", ", ".join(dev.get("ipv6") or []) or None),
+                        ("ports", ", ".join(str(p) for p in (dev.get("ports") or []))),
+                        ("IP publique (box)", dev.get("public_ip")),
+                        ("passerelle probable", (dev.get("gateway_guess") or [None])[0]),
+                        ("box probable", dev.get("box_brand")),
+                        ("operateur", dev.get("carrier")),
+                        ("PTR", dev.get("ptr")),
+                        ("ligne", dev.get("residential")),
+                        ("nom (annuaire)", ("%s %s" % (did.get("first") or "",
+                                                       did.get("last") or "")).strip()),
+                        ("age / ville", ("%s / %s" % (did.get("age") or "?",
+                                                      did.get("city") or "?")) if did else None),
+                        ("email", "non transmis par OmeTV")]
+                for key, val in rows:
+                    if val not in (None, "", "None"):
+                        parts.append("<div class=k>%s</div><div>%s</div>" % (key, html_esc(val)))
+                parts.append("</div>")
+                if dev.get("evidence"):
+                    parts.append("<ul>%s</ul>" % "".join(
+                        "<li>%s</li>" % html_esc(e) for e in dev["evidence"]))
+                if dev.get("note"):
+                    parts.append("<div class=k>%s</div>" % html_esc(dev["note"]))
+
+            # acces reseau : le transport de son cote, pas son compte
+            acc = d.get("access") or {}
+            if acc.get("label"):
+                parts.append("<h3>acces reseau du pair</h3><div class=grid>")
+                sent = acc.get("selected") or {}
+                cands = acc.get("candidates") or {}
+                rows = [("type", acc.get("label")),
+                        ("confiance", acc.get("confidence")),
+                        ("paire active", "%s%s%s" % (
+                            sent.get("type") or "n/a",
+                            " / " + str(sent.get("protocol")) if sent.get("protocol") else "",
+                            " port %s" % sent.get("port") if sent.get("port") else "")),
+                        ("candidats", "host %s, srflx %s, relay %s, prflx %s" % (
+                            cands.get("host", 0), cands.get("srflx", 0),
+                            cands.get("relay", 0), cands.get("prflx", 0))),
+                        ("LAN annonce", acc.get("lan") or "aucun"),
+                        ("sortie publique", acc.get("public_ip")),
+                        ("reseau", acc.get("carrier")),
+                        ("mobile", "oui" if acc.get("mobile") is True else
+                                   "non" if acc.get("mobile") is False else None),
+                        ("CGNAT", "oui" if acc.get("cgnat") else None),
+                        ("VPN / datacenter", "oui" if (acc.get("proxy") or acc.get("hosting"))
+                         else None),
+                        ("relais TURN", "oui" if acc.get("relay_used") else "non")]
+                for key, val in rows:
+                    if val not in (None, "", "None"):
+                        parts.append("<div class=k>%s</div><div>%s</div>" % (key, html_esc(val)))
+                parts.append("</div>")
+                if acc.get("evidence"):
+                    parts.append("<ul>%s</ul>" % "".join(
+                        "<li>%s</li>" % html_esc(e) for e in acc["evidence"]))
+                if acc.get("note"):
+                    parts.append("<div class=k>%s</div>" % html_esc(acc["note"]))
+
+            # moyen de connexion - la question centrale : comment il entre
+            login = d.get("login") or {}
+            if login.get("declared") or login.get("detected_providers") or login.get("peer_userid"):
+                parts.append("<h3>moyen de connexion</h3><div class=grid>")
+                for key, val in (("compte actif", login.get("active_label")),
+                                 ("preuve", login.get("evidence")),
+                                 ("user id du pair", login.get("peer_userid"))):
+                    if val:
+                        parts.append("<div class=k>%s</div><div>%s</div>" % (key, html_esc(val)))
+                analysis = login.get("userid_analysis") or {}
+                if analysis.get("note"):
+                    parts.append("<div class=k>forme du user id</div><div>%s</div>"
+                                 % html_esc("%s — %s" % (analysis.get("kind"),
+                                                         analysis.get("note"))))
+                seen = login.get("detected_providers") or []
+                if seen:
+                    parts.append("<div class=k>providers vus</div><div>%s</div>" % html_esc(
+                        ", ".join("%s x%s" % (p.get("label"), p.get("hits")) for p in seen)))
+                fields = login.get("peer_fields") or {}
+                if fields:
+                    parts.append("<div class=k>champs du compte</div><div>%s</div>" % html_esc(
+                        ", ".join("%s=%s" % (k, v) for k, v in sorted(fields.items()))))
+                parts.append("</div>")
+                piv = login.get("pivots") or []
+                if piv:
+                    parts.append("<table><tr><th>pivot</th><th>url</th></tr>")
+                    for line in piv:
+                        if line.get("url"):
+                            parts.append('<tr><td>%s</td><td><a href="%s">%s</a></td></tr>' % (
+                                html_esc(line.get("name")), html_esc(line.get("url")),
+                                html_esc(line.get("url"))))
+                        else:
+                            parts.append("<tr><td>%s</td><td class=k>%s</td></tr>" % (
+                                html_esc(line.get("name")), html_esc(line.get("note"))))
+                    parts.append("</table>")
+
+            # compte OmeTV — la jointure exacte, pas une ressemblance
+            account = d.get("account") or {}
+            if account.get("userid"):
+                parts.append("<h3>compte OmeTV — jointure par identifiant</h3><div class=grid>")
+                prof = account.get("profile") or {}
+                for key, val in (("user id du pair", account.get("userid")),
+                                 ("identifiant interne", account.get("uuid")),
+                                 ("forme", account.get("form")),
+                                 ("statut", account.get("status")),
+                                 ("raison", account.get("why"))):
+                    if val:
+                        parts.append("<div class=k>%s</div><div>%s</div>" % (key, html_esc(val)))
+                if prof:
+                    for key, val in (("profil", prof.get("id")),
+                                     ("nom", ("%s %s" % (prof.get("first") or "",
+                                                         prof.get("last") or "")).strip()),
+                                     ("age", prof.get("age")), ("sexe", prof.get("sex")),
+                                     ("ville", prof.get("city")),
+                                     ("pays", prof.get("country")),
+                                     ("premium", "oui" if prof.get("premium") else "non")):
+                        if val not in (None, ""):
+                            parts.append("<div class=k>%s</div><div>%s</div>" % (
+                                key, html_esc(val)))
+                    if prof.get("avatar"):
+                        parts.append('<div class=k>avatar</div><div><a href="%s">%s</a></div>'
+                                     % (html_esc(prof.get("avatar")),
+                                        html_esc(prof.get("avatar"))))
+                scan = account.get("scan") or {}
+                if scan:
+                    parts.append("<div class=k>balayage</div><div>%s</div>" % html_esc(
+                        "%s profils de %s, index %s -> %s" % (
+                            scan.get("scanned"), scan.get("city"),
+                            scan.get("indexed_before"), scan.get("indexed_after"))))
+                parts.append("</div>")
+
+            chain = d.get("email_report") or {}
+            if chain.get("email"):
+                parts.append("<h3>chaine email — verification technique</h3><div class=grid>")
+                smtp = chain.get("smtp") or {}
+                for key, val in (("adresse", chain.get("email")),
+                                 ("verdict", chain.get("verdict")),
+                                 ("gravatar", (chain.get("gravatar") or {}).get("display")),
+                                 ("reputation", (chain.get("rep") or {}).get("reputation")),
+                                 ("serveur mail", smtp.get("verdict"))):
+                    if val:
+                        parts.append("<div class=k>%s</div><div>%s</div>" % (key, html_esc(val)))
+                parts.append("</div>")
+                accounts = chain.get("accounts") or []
+                if accounts:
+                    parts.append("<table><tr><th>service</th><th>compte</th></tr>")
+                    for acc in accounts:
+                        parts.append('<tr><td>%s</td><td><a href="%s">%s</a></td></tr>' % (
+                            html_esc(acc.get("service")), html_esc(acc.get("url")),
+                            html_esc(acc.get("url"))))
+                    parts.append("</table>")
+
+            hunt = (d.get("directory") or {}).get("hunt") or {}
+            if hunt.get("matches"):
+                parts.append("<h3>visage retrouve dans l'annuaire OmeTV</h3>")
+                parts.append("<table><tr><th>distance</th><th>nom</th><th>age</th><th>ville</th><th>profil</th></tr>")
+                for cand in hunt["matches"]:
+                    parts.append('<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td><a href="%s">%s</a></td></tr>' % (
+                        html_esc(cand.get("distance")),
+                        html_esc("%s %s" % (cand.get("first") or "", cand.get("last") or "")),
+                        html_esc(cand.get("age")), html_esc(cand.get("city")),
+                        html_esc(cand.get("avatar")), html_esc(cand.get("id"))))
+                parts.append("</table>")
+                parts.append("<div class=k>une distance de 0 a 6 sur 64 bits est une correspondance "
+                             "visuelle forte ; au-dela, c'est une piste a ouvrir.</div>")
 
             matches = d.get("people_matches") or []
             if matches:
@@ -2669,10 +5028,18 @@ class Store:
                  "- Genere: %s" % now_iso(),
                  "- Version: %s" % VERSION,
                  "- IP publique locale: %s" % (GEO.self_ip or "inconnue"),
-                 "- Sessions: %d" % snap["counts"]["sessions"], ""]
+                 "- Sessions: %d" % snap["counts"]["sessions"],
+                 "- Sessions archivees (skip): %d" % snap["counts"].get("archived", 0), ""]
         for sid, session in snap["sessions"].items():
             d = session.get("dossier") or {}
-            if not (d.get("connections") or d.get("frames")):
+            lg = d.get("login") or {}
+            ident_d = d.get("identity") or {}
+            acc_d = d.get("account") or {}
+            if not (d.get("connections") or d.get("frames") or lg.get("declared")
+                    or lg.get("detected_providers") or lg.get("peer_userid")
+                    or ident_d.get("first") or ident_d.get("pseudo")
+                    or acc_d.get("userid")
+                    or (d.get("directory") or {}).get("hunt")):
                 continue
             lines += ["## Personne en face — `%s`" % sid, "",
                       "- Vu le: %s" % d.get("first_seen"),
@@ -2683,11 +5050,129 @@ class Store:
                       "- Client: %s" % (d.get("client") or "n/a"),
                       "- Codecs: %s" % (", ".join(d.get("codecs") or []) or "n/a"),
                       "- Meilleure frame: %s" % (d.get("best_frame") or "aucune"), ""]
+            if session.get("closed_at"):
+                lines.insert(len(lines) - 1,
+                             "- Statut: ferme (skip) le %s" % str(session["closed_at"])[11:19])
             for match in (d.get("people_matches") or []):
                 lines.append("- Meme personne: session `%s` du %s — %s (distance %s)" % (
                     match.get("session"), match.get("when"), match.get("verdict"),
                     match.get("distance")))
             if d.get("people_matches"):
+                lines.append("")
+
+            dev = d.get("device") or {}
+            if dev.get("summary"):
+                did = dev.get("identity") or {}
+                lines += ["", "### Appareil et box", "",
+                          "- IP de l'appareil: %s" % (dev.get("device_ip") or "non transmise"),
+                          "- mDNS: %s" % (dev.get("mdns") or "n/a"),
+                          "- IP publique (box): %s" % (dev.get("public_ip") or "n/a"),
+                          "- Passerelle probable: %s" % ((dev.get("gateway_guess") or ["n/a"])[0]),
+                          "- Box probable: %s" % (dev.get("box_brand") or "n/a"),
+                          "- Operateur: %s" % (dev.get("carrier") or "n/a"),
+                          "- PTR: %s" % (dev.get("ptr") or "n/a"),
+                          "- Nom (annuaire): %s" % (("%s %s" % (did.get("first") or "",
+                                                               did.get("last") or "")).strip()
+                                                    or "n/a"),
+                          "- Email: non transmis par OmeTV"]
+                for ev in (dev.get("evidence") or []):
+                    lines.append("- Preuve: %s" % ev)
+
+            acc = d.get("access") or {}
+            if acc.get("label"):
+                sent = acc.get("selected") or {}
+                cands = acc.get("candidates") or {}
+                lines += ["", "### Acces reseau", "",
+                          "- Type: %s" % acc.get("label"),
+                          "- Confiance: %s" % acc.get("confidence"),
+                          "- Paire active: %s / %s port %s" % (
+                              sent.get("type") or "n/a",
+                              sent.get("protocol") or "n/a",
+                              sent.get("port") or "n/a"),
+                          "- Candidats: host %s, srflx %s, relay %s, prflx %s" % (
+                              cands.get("host", 0), cands.get("srflx", 0),
+                              cands.get("relay", 0), cands.get("prflx", 0)),
+                          "- LAN annonce: %s" % (acc.get("lan") or "aucun"),
+                          "- Sortie publique: %s" % (acc.get("public_ip") or "n/a"),
+                          "- Reseau: %s" % (acc.get("carrier") or "n/a"),
+                          "- Relais TURN: %s" % ("oui" if acc.get("relay_used") else "non")]
+                for ev in (acc.get("evidence") or []):
+                    lines.append("- Preuve: %s" % ev)
+
+            if lg.get("declared") or lg.get("detected_providers") or lg.get("peer_userid"):
+                lines += ["", "### Moyen de connexion", "",
+                          "- Compte actif: %s" % (lg.get("active_label") or "inconnu"),
+                          "- Preuve: %s" % (lg.get("evidence") or "n/a"),
+                          "- User id du pair: `%s`" % (lg.get("peer_userid") or "n/a")]
+                analysis = lg.get("userid_analysis") or {}
+                if analysis.get("note"):
+                    lines.append("- Forme du user id: %s — %s" % (analysis.get("kind"),
+                                                                 analysis.get("note")))
+                seen = lg.get("detected_providers") or []
+                if seen:
+                    lines.append("- Providers vus: %s" % ", ".join(
+                        "%s x%s" % (p.get("label"), p.get("hits")) for p in seen))
+                fields = lg.get("peer_fields") or {}
+                if fields:
+                    lines.append("- Champs du compte: %s" % ", ".join(
+                        "%s=%s" % (k, v) for k, v in sorted(fields.items())))
+                piv = lg.get("pivots") or []
+                if piv:
+                    lines.append("")
+                    for line in piv:
+                        if line.get("url"):
+                            lines.append("- [%s](%s)" % (line.get("name"), line.get("url")))
+                        else:
+                            lines.append("- %s — %s" % (line.get("name"), line.get("note")))
+                lines.append("")
+
+            account = d.get("account") or {}
+            if account.get("userid"):
+                prof = account.get("profile") or {}
+                lines += ["", "### Compte OmeTV — jointure par identifiant", "",
+                          "- User id du pair: `%s`" % account.get("userid"),
+                          "- Identifiant interne: `%s` (%s)" % (account.get("uuid"),
+                                                                account.get("form")),
+                          "- Statut: %s — %s" % (account.get("status"), account.get("why") or "")]
+                if prof:
+                    lines += ["- Profil: **%s** (`%s`)" % (
+                                  ("%s %s" % (prof.get("first") or "",
+                                              prof.get("last") or "")).strip(),
+                                  prof.get("id")),
+                              "- Age / sexe: %s / %s" % (prof.get("age"), prof.get("sex")),
+                              "- Ville: %s (%s)" % (prof.get("city"), prof.get("country")),
+                              "- Premium: %s" % ("oui" if prof.get("premium") else "non")]
+                    if prof.get("avatar"):
+                        lines.append("- Avatar: %s" % prof.get("avatar"))
+                scan = account.get("scan") or {}
+                if scan:
+                    lines.append("- Balayage: %s profils de %s, index %s -> %s" % (
+                        scan.get("scanned"), scan.get("city"),
+                        scan.get("indexed_before"), scan.get("indexed_after")))
+                lines.append("")
+
+            chain = d.get("email_report") or {}
+            if chain.get("email"):
+                smtp = chain.get("smtp") or {}
+                lines += ["", "### Chaine email", "",
+                          "- Adresse: %s" % chain.get("email"),
+                          "- Verdict: %s" % (chain.get("verdict") or "n/a"),
+                          "- Serveur mail: %s" % (smtp.get("verdict") or "n/a"),
+                          "- Gravatar: %s" % ((chain.get("gravatar") or {}).get("display") or "aucun"),
+                          "- Reputation: %s" % ((chain.get("rep") or {}).get("reputation") or "n/a")]
+                for acc in (chain.get("accounts") or []):
+                    lines.append("- Compte lie: [%s](%s)" % (acc.get("service"), acc.get("url")))
+                lines.append("")
+
+            hunt = (d.get("directory") or {}).get("hunt") or {}
+            if hunt.get("matches"):
+                lines += ["", "### Visage retrouve dans l'annuaire OmeTV", "",
+                          "| distance | nom | age | ville | profil |", "|---|---|---|---|---|"]
+                for cand in hunt["matches"]:
+                    lines.append("| %s | %s | %s | %s | %s |" % (
+                        cand.get("distance"),
+                        "%s %s" % (cand.get("first") or "", cand.get("last") or ""),
+                        cand.get("age"), cand.get("city"), cand.get("avatar") or ""))
                 lines.append("")
             lines.append("### Contacts relies a sa connexion")
             if d.get("emails"):
@@ -2811,11 +5296,26 @@ HOOK_JS = r"""(function () {
   var plainBusy = false;
   var pcCount = 0;
 
+  function relayed() {
+    try {
+      return document.documentElement.getAttribute("data-ometv-bridge") === "1";
+    } catch (e) { return false; }
+  }
+
   function post(path, body) {
     var msg = JSON.stringify({path: path, body: body});
     if (window.__omeTvTrackerSend) {
       try { window.__omeTvTrackerSend(msg); return; } catch (e) {}
     }
+    var bridged = relayed();
+    try {
+      window.dispatchEvent(new CustomEvent("__ometv_tracker__", {
+        detail: msg
+      }));
+    } catch (e) {}
+    // L'extension pose data-ometv-bridge sur <html> : le service worker relaie
+    // deja, et un fetch depuis la page serait bloque par LNA de toute facon.
+    if (bridged) return;
     try {
       fetch(API + path, {
         method: "POST",
@@ -2824,15 +5324,18 @@ HOOK_JS = r"""(function () {
         keepalive: true
       }).catch(function () {});
     } catch (e) {}
-    try {
-      window.dispatchEvent(new CustomEvent("__ometv_tracker__", {
-        detail: msg
-      }));
-    } catch (e) {}
   }
 
   function meta() {
-    return {ua: navigator.userAgent, href: location.href, ts: Date.now()};
+    // Un identifiant par onglet : c'est lui qui permet au serveur de savoir
+    // qu'une nouvelle session remplace l'ancienne quand le pair change.
+    var page = window.__omeTvPage;
+    if (!page) {
+      page = "pg" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+      window.__omeTvPage = page;
+    }
+    return {ua: navigator.userAgent, href: location.href, ts: Date.now(),
+            page: page};
   }
 
   function push(type, id, data) {
@@ -3072,20 +5575,142 @@ BRIDGE_JS = r"""(function () {
   "use strict";
   if (window.__omeTvBridge) return;
   window.__omeTvBridge = true;
-  var API = "__API__";
+
+  // Le monde isole garde l'origine de la page : un fetch vers 127.0.0.1 y est
+  // bloque par Local Network Access. On passe donc par le service worker de
+  // l'extension, dont l'origine est chrome-extension:// — hors du champ LNA.
+  var pending = 0;
+  var MAX_PENDING = 40;
+
+  function relay(path, body) {
+    try {
+      if (!chrome || !chrome.runtime || !chrome.runtime.id) return;
+    } catch (e) { return; }
+    if (pending >= MAX_PENDING) return;
+    pending++;
+    try {
+      chrome.runtime.sendMessage({kind: "post", path: path, body: body}, function () {
+        pending--;
+        void (chrome.runtime.lastError);
+      });
+    } catch (e) { pending--; }
+  }
+
   window.addEventListener("__ometv_tracker__", function (ev) {
     var msg;
     try { msg = JSON.parse(ev.detail); } catch (e) { return; }
     if (!msg || !msg.path) return;
-    try {
-      fetch(API + msg.path, {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify(msg.body || {}),
-        keepalive: true
-      }).catch(function () {});
-    } catch (e) {}
+    relay(msg.path, msg.body || {});
   }, true);
+
+  // Le monde isole et le monde de la page ne partagent pas leurs variables.
+  // Ils partagent le DOM : un attribut sur <html> est le seul canal fiable
+  // pour dire au hook que le relais est en place.
+  try {
+    document.documentElement.setAttribute("data-ometv-bridge", "1");
+    window.dispatchEvent(new CustomEvent("__ometv_bridge_ready__"));
+  } catch (e) {}
+})();
+"""
+
+SW_JS = r"""(function () {
+  "use strict";
+  // Le port de l'UI peut changer d'un lancement a l'autre (8765..8777). Les
+  // trames du hook ne doivent pas mourir pour autant : le service worker
+  // essaie la liste, et se verrouille sur le premier port qui repond.
+  var BASE = "__API__";
+  var PORTS = [];
+  (function () {
+    var start = parseInt((BASE.split(":")[2] || "8765"), 10) || 8765;
+    for (var p = 8765; p <= 8781; p++) PORTS.push(p);
+    var at = PORTS.indexOf(start);
+    if (at > 0) { PORTS.splice(at, 1); PORTS.unshift(start); }
+  })();
+  var portAt = 0;
+  var active = null;
+
+  var queue = [];
+  var sending = false;
+
+  function url(path) {
+    var port = active || PORTS[portAt];
+    return "http://127.0.0.1:" + port + path;
+  }
+
+  function pump() {
+    if (sending || !queue.length) return;
+    sending = true;
+    var item = queue.shift();
+    var ctrl = new AbortController();
+    var timer = setTimeout(function () { ctrl.abort(); }, 8000);
+    fetch(url(item.path), {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(item.body),
+      signal: ctrl.signal
+    }).then(function (resp) {
+      clearTimeout(timer);
+      sending = false;
+      if (resp && resp.ok) {
+        // port confirme : on y reste
+        active = active || PORTS[portAt];
+        pump();
+        return;
+      }
+      next(item);
+    }).catch(function () {
+      clearTimeout(timer);
+      sending = false;
+      next(item);
+    });
+  }
+
+  function next(item) {
+    var hops = item.hops || 0;
+    if (hops < PORTS.length) {
+      // le serveur a peut-etre bouge de port : on oublie le verrou et on rescanne
+      active = null;
+      portAt = (portAt + 1) % PORTS.length;
+      item.hops = hops + 1;
+      queue.unshift(item);
+      setTimeout(pump, 120);
+      return;
+    }
+    if (!item.dead) {
+      item.dead = true;
+      // une seconde chance : le serveur peut demarrer apres le navigateur
+      item.hops = 0;
+      queue.unshift(item);
+      setTimeout(pump, 1500);
+      return;
+    }
+    // vraiment perdue : la file repart au prochain signe
+    setTimeout(pump, 3000);
+  }
+
+  function enqueue(path, body) {
+    if (queue.length > 400) queue.splice(0, queue.length - 400);
+    queue.push({path: path, body: body, retried: false, hops: 0});
+    pump();
+  }
+
+  chrome.runtime.onMessage.addListener(function (msg, sender, respond) {
+    if (!msg || msg.kind !== "post") return;
+    enqueue(msg.path, msg.body || {});
+    try { respond({ok: true}); } catch (e) {}
+    return true;
+  });
+
+  function hello() {
+    enqueue("/api/hello", {ext: chrome.runtime.getManifest().version,
+                          origin: "extension"});
+  }
+
+  chrome.runtime.onStartup.addListener(hello);
+  chrome.runtime.onInstalled.addListener(hello);
+  chrome.alarms.create("hello", {periodInMinutes: 0.5});
+  chrome.alarms.onAlarm.addListener(hello);
+  hello();
 })();
 """
 
@@ -3094,6 +5719,8 @@ MANIFEST = {
     "name": "OmeTv Tracker Bridge",
     "version": VERSION,
     "description": "Injection automatique du hook OmeTv Tracker sur ome.tv",
+    "background": {"service_worker": "sw.js"},
+    "permissions": ["alarms"],
     "content_scripts": [
         {"matches": ["*://ome.tv/*", "*://*.ome.tv/*"],
          "js": ["bridge.js"], "run_at": "document_start", "all_frames": True},
@@ -3116,16 +5743,59 @@ BROWSER_CANDIDATES = [
 ]
 
 
-def write_extension(api_port):
-    ext = os.path.join(ROOT, "extension")
+def write_extension(api_port, target=None):
+    ext = target or os.path.join(ROOT, "extension")
     os.makedirs(ext, exist_ok=True)
     api = "http://127.0.0.1:%d" % api_port
     with open(os.path.join(ext, "hook.js"), "w", encoding="utf-8") as fh:
         fh.write(hook_js(api))
     with open(os.path.join(ext, "bridge.js"), "w", encoding="utf-8") as fh:
-        fh.write(BRIDGE_JS.replace("__API__", api))
+        fh.write(BRIDGE_JS)
+    with open(os.path.join(ext, "sw.js"), "w", encoding="utf-8") as fh:
+        fh.write(SW_JS.replace("__API__", api))
     atomic_json(os.path.join(ext, "manifest.json"), MANIFEST)
     return ext
+
+
+def install_extension(api_port):
+    """Ecrit l'extension, ouvre son dossier et la page chrome://extensions.
+
+    Une seule installation, dans le profil par defaut. Ensuite le Chrome
+    habituel suffit : plus de second profil, plus de port de debug, et la
+    permission camera deja accordee a ome.tv reste valable.
+    """
+    ext = write_extension(api_port)
+    browser = find_browser()
+    opened = {"folder": False, "extensions": False}
+    try:
+        if os.name == "nt":
+            os.startfile(ext)  # noqa: S606 - ouvre l'explorateur, rien d'autre
+            opened["folder"] = True
+        else:
+            opened["folder"] = bool(subprocess.Popen(["xdg-open", ext]))
+    except Exception:
+        pass
+    if browser:
+        try:
+            subprocess.Popen([browser, "chrome://extensions/"], close_fds=True,
+                             creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+            opened["extensions"] = True
+        except OSError:
+            pass
+    return {
+        "ok": True, "path": ext, "api": "http://127.0.0.1:%d" % api_port,
+        "opened": opened,
+        "steps": [
+            "chrome://extensions est ouvert" if opened["extensions"]
+            else "ouvre chrome://extensions",
+            "active le mode developpeur (en haut a droite)",
+            "Charger l'extension non empaquetee",
+            "choisis le dossier : %s" % ext,
+            "recharge l'onglet ome.tv — l'extension injecte le hook toute seule",
+        ],
+        "note": "le port change ? rien a faire : le service worker essaie 8765-8781 "
+                "et se verrouille sur celui qui repond.",
+    }
 
 
 def find_browser():
@@ -3134,6 +5804,26 @@ def find_browser():
         if os.path.isfile(full):
             return full
     return None
+
+
+def browser_running(browser=None):
+    """Un Chrome tourne-t-il deja ?
+
+    Sert a decider si --load-extension a une chance d'etre lu : sur une
+    instance vivante, la ligne de commande n'est pas relue, seule l'URL est
+    transmise. Une erreur ici ne doit jamais empecher le lancement.
+    """
+    name = os.path.basename(browser or "chrome.exe").lower() or "chrome.exe"
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq %s" % name,
+                                  "/NH"], capture_output=True, timeout=6,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return name.encode() in (out.stdout or b"").lower()
+        out = subprocess.run(["pgrep", "-f", name], capture_output=True, timeout=6)
+        return out.returncode == 0
+    except Exception:
+        return True  # dans le doute : ne pas ajouter de drapeau
 
 
 class WSClient:
@@ -3226,6 +5916,9 @@ class WSClient:
             pass
 
 
+EXT_LINK = {"seen": 0.0, "version": None, "frames": 0}
+
+
 class AutoInject:
     def __init__(self, api_port=DEFAULT_PORT, debug_port=9222):
         self.api_port = api_port
@@ -3239,7 +5932,8 @@ class AutoInject:
         self.status = {
             "enabled": False, "debug_port": debug_port, "browser": None,
             "pages": 0, "attached": 0, "last": "inactif", "error": None,
-            "launch_attempts": 0, "extension": None,
+            "launch_attempts": 0, "extension": None, "mode": "own",
+            "ext_online": False, "ext_seen": None, "ext_version": None,
         }
         self._ws_url = {}
 
@@ -3257,6 +5951,11 @@ class AutoInject:
             data = dict(self.status)
         data["enabled"] = self.enabled
         data["extension"] = os.path.join(ROOT, "extension")
+        seen = EXT_LINK.get("seen") or 0
+        data["ext_online"] = bool(seen and (time.time() - seen) < 90)
+        data["ext_seen"] = (time.strftime("%H:%M:%S", time.localtime(seen)) if seen else None)
+        data["ext_version"] = EXT_LINK.get("version")
+        data["ext_frames"] = EXT_LINK.get("frames")
         return data
 
     # -- http debug -------------------------------------------------------
@@ -3274,25 +5973,48 @@ class AutoInject:
             return []
 
     # -- browser ----------------------------------------------------------
-    def launch(self, url="https://ome.tv/"):
+    def launch(self, url="https://ome.tv/", mode=None):
+        """Ouvre ome.tv dans le Chrome de l'utilisateur, profil par defaut.
+
+        Aucun drapeau : pas de --user-data-dir, pas de --remote-debugging-port,
+        pas de --use-fake-*. Le profil est celui qui tourne deja, donc la
+        permission camera est celle que Chrome a accordee a ome.tv — la camera
+        continue de fonctionner. La capture passe par l'extension, pas par CDP.
+        """
+        mode = mode or "own"
         browser = self.chrome_path or find_browser()
         if not browser:
             with self.lock:
                 self.status["error"] = "aucun navigateur Chromium trouve"
             return {"ok": False, "error": "aucun navigateur Chromium trouve"}
         extension = write_extension(self.api_port)
-        profile = os.path.join(ROOT, "chrome-profile")
-        os.makedirs(profile, exist_ok=True)
-        args = [
-            browser,
-            "--remote-debugging-port=%d" % self.debug_port,
-            "--user-data-dir=" + profile,
-            "--load-extension=" + extension,
-            "--disable-features=DisableLoadExtensionCommandLineSwitch,Translate,OptimizationHints",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--new-window", url,
-        ]
+
+        if mode == "debug":
+            profile = os.path.join(ROOT, "chrome-profile")
+            os.makedirs(profile, exist_ok=True)
+            args = [browser,
+                    "--remote-debugging-port=%d" % self.debug_port,
+                    "--user-data-dir=" + profile,
+                    "--load-extension=" + extension,
+                    "--disable-features=DisableLoadExtensionCommandLineSwitch,"
+                    "Translate,OptimizationHints",
+                    "--no-first-run", "--no-default-browser-check",
+                    "--new-window", url]
+            note = "profil dedie + CDP"
+        else:
+            # Le Chrome habituel. Aucun --user-data-dir, aucun port de debug,
+            # aucun --disable-* : le profil, les permissions et la camera
+            # restent exactement ce que Chrome a deja accorde a ome.tv.
+            args = [browser]
+            if not browser_running(browser):
+                # Chrome pas encore lance : on tente le chargement direct de
+                # l'extension. S'il l'ignore, l'installation manuelle reste la
+                # voie sure — rien n'est casse, aucun drapeau de securite n'est
+                # touche.
+                args.append("--load-extension=" + extension)
+            args.append(url)
+            note = "Chrome habituel, camera intacte"
+
         try:
             subprocess.Popen(args, close_fds=True,
                              creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
@@ -3302,10 +6024,11 @@ class AutoInject:
             return {"ok": False, "error": str(exc)}
         with self.lock:
             self.status["browser"] = browser
+            self.status["mode"] = mode
             self.status["launch_attempts"] += 1
-            self.status["last"] = "navigateur lance"
-        return {"ok": True, "browser": browser, "extension": extension,
-                "profile": profile}
+            self.status["last"] = "navigateur lance (%s)" % note
+        return {"ok": True, "browser": browser, "extension": extension, "mode": mode,
+                "note": note}
 
     # -- injection --------------------------------------------------------
     def inject(self, target):
@@ -3423,9 +6146,21 @@ class AutoInject:
             with self.lock:
                 self.status["attached"] = 0
                 self.status["pages"] = 0
+            # en mode "own" il n'y a pas de port de debug par construction :
+            # on ne relance pas un navigateur, on ne crie pas non plus.
+            if self.status.get("mode") == "own":
+                seen = EXT_LINK.get("seen") or 0
+                with self.lock:
+                    if seen and time.time() - seen < 90:
+                        self.status["ext_online"] = True
+                        self.status["error"] = None
+                        self.status["last"] = "extension active"
+                    elif self.status.get("launch_attempts"):
+                        self.status["error"] = "extension absente ou inactive"
+                return
             if not getattr(self, "_last_launch", 0) or time.time() - self._last_launch > 40:
                 self._last_launch = time.time()
-                self.launch()
+                self.launch(mode="debug")
             return
         targets = [t for t in self.list_targets()
                    if t.get("type") == "page" and "ome.tv" in (t.get("url") or "")]
@@ -3489,313 +6224,453 @@ HTML = r"""<!doctype html>
 <html lang="fr"><head><meta charset="utf-8">
 <title>OmeTv Tracker</title>
 <style>
-:root{--bg:#0b0d10;--pan:#12161b;--lin:#1e252d;--txt:#d7dee6;--dim:#7d8a99;--acc:#3fd0c9;--warn:#e0a33e}
+:root{--bg:#0b0d10;--pan:#12161b;--lin:#1e252d;--txt:#d7dee6;--dim:#7d8a99;--acc:#3fd0c9}
 *{box-sizing:border-box}
-body{margin:0;font:13px/1.5 "Consolas",monospace;background:var(--bg);color:var(--txt)}
-header{display:flex;gap:14px;align-items:center;padding:10px 16px;background:var(--pan);border-bottom:1px solid var(--lin);position:sticky;top:0;z-index:9}
-h1{font-size:15px;margin:0;letter-spacing:1px}
+body{margin:0;font:12px/1.35 "Consolas",monospace;background:var(--bg);color:var(--txt)}
+header{display:flex;gap:10px;align-items:center;padding:5px 10px;background:var(--pan);border-bottom:1px solid var(--lin);position:sticky;top:0;z-index:9;font-size:11px}
+h1{font-size:12px;margin:0;letter-spacing:1.5px}
 .tag{color:var(--dim)}
 b.acc{color:var(--acc)}
-main{display:grid;grid-template-columns:1fr 340px;gap:12px;padding:12px}
-@media(max-width:1100px){main{grid-template-columns:1fr}}
-.card{background:var(--pan);border:1px solid var(--lin);border-radius:6px;padding:10px 12px;margin-bottom:12px}
-.card h2{font-size:12px;margin:0 0 8px;color:var(--acc);letter-spacing:1px;text-transform:uppercase}
+main{display:grid;grid-template-columns:minmax(0,1fr) 292px;gap:8px;padding:8px;align-items:start}
+@media(max-width:1040px){main{grid-template-columns:1fr}}
+.card{background:var(--pan);border:1px solid var(--lin);border-radius:5px;padding:6px 8px;margin-bottom:7px}
+.card h2{font-size:10px;margin:0 0 4px;color:var(--acc);letter-spacing:1px;text-transform:uppercase}
 table{width:100%;border-collapse:collapse}
-th,td{text-align:left;padding:3px 6px;border-bottom:1px solid #171d24;font-size:12px}
+th,td{text-align:left;padding:1px 5px;border-bottom:1px solid #171d24;font-size:11px;vertical-align:top}
 th{color:var(--dim);font-weight:400}
 a{color:var(--acc);text-decoration:none}
 a:hover{text-decoration:underline}
-button{background:#192129;color:var(--txt);border:1px solid var(--lin);border-radius:4px;padding:5px 10px;font:inherit;cursor:pointer}
+button{background:#192129;color:var(--txt);border:1px solid var(--lin);border-radius:3px;padding:2px 7px;font:inherit;font-size:11px;cursor:pointer}
 button:hover{border-color:var(--acc);color:var(--acc)}
-input,textarea{width:100%;background:#0d1116;color:var(--txt);border:1px solid var(--lin);border-radius:4px;padding:5px 7px;font:inherit}
-textarea{min-height:80px;resize:vertical}
-.mono{font-size:11px;color:var(--dim);word-break:break-all}
-.frames{display:flex;flex-wrap:wrap;gap:6px}
-.frames img{width:150px;border:1px solid var(--lin);border-radius:4px}
-.pill{display:inline-block;padding:1px 7px;border-radius:9px;background:#182029;color:var(--dim);font-size:11px;margin-right:4px}
-.pill.wan{color:#e0735e;background:#2a1714}
-.pill.lan{color:#8fd0ff;background:#131f2a}
-.ok{color:#4fce7a}.no{color:#e0735e}
+input,select,textarea{background:#0d1116;color:var(--txt);border:1px solid var(--lin);border-radius:3px;padding:2px 5px;font:inherit;font-size:11px}
+textarea{min-height:54px;resize:vertical}
+.mono{font-size:10.5px;color:var(--dim);word-break:break-all}
+.frames{display:flex;flex-wrap:wrap;gap:4px}
+.frames img{width:112px;display:block;border:1px solid var(--lin);border-radius:3px}
+.pill{display:inline-block;padding:0 6px;border-radius:8px;background:#182029;color:var(--dim);font-size:10px;margin-right:3px}
+.ok{color:#4fce7a}
+.no{color:#e0735e}
 .k{color:var(--dim)}
-pre{white-space:pre-wrap;font-size:11px;color:var(--dim);margin:0}
-.row{display:flex;gap:6px;margin-bottom:6px;flex-wrap:wrap}
-.grid2{display:grid;grid-template-columns:110px 1fr;gap:2px 8px}
-.techonly{display:none}
-body.tech .techonly{display:block}
-.dossier{display:grid;grid-template-columns:230px 1fr;gap:12px;align-items:start}
-@media(max-width:820px){.dossier{grid-template-columns:1fr}}
-.dossier img.best{width:230px;border:1px solid var(--acc);border-radius:4px}
-.vital{font-size:15px;color:#e8f1f8}
-.emailrow{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid #171d24;padding:3px 0;font-size:12px}
-.badge{font-size:10px;padding:1px 6px;border-radius:8px;background:#182029;color:var(--dim)}
+pre{white-space:pre-wrap;font-size:10.5px;color:var(--dim);margin:0}
+.row{display:flex;gap:4px;flex-wrap:wrap;align-items:center}
+.grid2{display:grid;grid-template-columns:84px minmax(0,1fr);gap:0 6px}
+.techonly{display:none!important}
+body.tech .techonly{display:block!important}
+.cardhead{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:-6px -8px 6px;padding:4px 8px;border-bottom:1px solid var(--lin);background:#141a20;border-radius:5px 5px 0 0}
+.chips{display:flex;gap:4px;flex-wrap:wrap}
+.chip{padding:1px 7px;border:1px solid var(--lin);border-radius:10px;cursor:pointer;font-size:11px;color:var(--dim);white-space:nowrap}
+.chip:hover{border-color:var(--acc)}
+.chip.on{border-color:var(--acc);color:var(--acc);background:#0f1e21}
+.dossier{display:grid;grid-template-columns:186px minmax(0,1fr);gap:8px;align-items:start}
+@media(max-width:860px){.dossier{grid-template-columns:1fr}}
+.dossier img.best{width:186px;display:block;border:1px solid var(--acc);border-radius:4px}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:7px}
+@media(max-width:1240px){.cols{grid-template-columns:1fr}}
+.blk{border:1px solid var(--lin);border-radius:4px;padding:5px 7px;background:#0e1318;min-width:0}
+.blk>b.t{display:block;color:var(--acc);font-size:10px;letter-spacing:1px;margin-bottom:3px}
+.badge{font-size:10px;padding:0 5px;border-radius:7px;background:#182029;color:var(--dim)}
 .badge.directe{color:#4fce7a;background:#12251a}
-.badge.faible{color:#e0a95e;background:#2a2114}
-.idbox input{background:#0e1318;border:1px solid #1c252e;color:#c8d3dc;font:12px ui-monospace,Consolas,monospace;padding:3px 6px;border-radius:3px}
-.cardhead{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid var(--lin)}
-.peerbox{margin:6px 0 10px;padding:8px 10px;border:1px solid var(--lin);border-left:3px solid var(--acc);border-radius:4px;background:#0e1318}
-.peerbox .ip{color:var(--acc);font-size:15px;letter-spacing:.5px;margin-bottom:4px}
-.pl{margin-top:6px;font-size:11px;line-height:1.7}
+.vital{font-size:13px;color:#e8f1f8}
+details{background:var(--pan);border:1px solid var(--lin);border-radius:5px;padding:4px 8px;margin-bottom:7px}
+details>summary{cursor:pointer;color:var(--acc);font-size:10px;letter-spacing:1px;text-transform:uppercase;list-style:none;outline:none}
+details>summary::-webkit-details-marker{display:none}
+details>summary::before{content:"+ ";color:var(--dim)}
+details[open]>summary::before{content:"- "}
+details>*:not(summary){margin-top:5px}
+.emailrow{display:flex;justify-content:space-between;gap:6px;border-bottom:1px solid #171d24;padding:1px 0;font-size:11px}
 </style></head><body>
 <header>
   <h1>OMETV <span class="acc">TRACKER</span></h1>
-  <span class="tag">self ip <b class="acc" id="selfip">...</b></span>
-  <span class="tag">sessions <b id="ns">0</b></span>
-  <span class="tag">frames <b id="nf">0</b></span>
+  <span class="tag">ip <b class="acc" id="selfip">...</b></span>
+  <span class="tag"><b id="ns">0</b> sess</span>
+  <span class="tag"><b id="nf">0</b> fr</span>
+  <span class="tag" id="natag" style="display:none"><b id="na">0</b> archive</span>
   <span class="tag">auto <b id="auto" class="acc">-</b></span>
   <span style="flex:1"></span>
-  <label class="tag" style="cursor:pointer"><input type="checkbox" id="tech" onchange="document.body.classList.toggle('tech',this.checked)"> technique</label>
-  <button onclick="launchChrome()">Lancer Chrome</button>
-  <button onclick="exportHtml()">Dossier HTML</button>
+  <button onclick="launchChrome()">Chrome</button>
+  <button onclick="installExt()">extension</button>
+  <button onclick="exportHtml()">Dossier</button>
+  <label class="tag" style="cursor:pointer"><input type="checkbox" id="tech" onchange="document.body.classList.toggle('tech',this.checked)"> tech</label>
 </header>
 <main>
   <section>
-    <div class="card">
-      <h2>Sessions capturees</h2>
-      <div id="sessions"><pre class="mono">En attente d'un match.</pre></div>
-    </div>
-    <div class="card">
-      <h2>Frames / galerie</h2>
-      <div class="frames" id="frames"></div>
-    </div>
+    <div class="card" style="padding:4px 7px"><div class="chips" id="sessions"><span class="mono">en attente d un match</span></div></div>
+    <div id="peer"></div>
+    <details><summary>frames</summary><div class="frames" id="frames"></div></details>
   </section>
   <aside>
-    <div class="card">
-      <h2>Injection automatique</h2>
+    <details><summary>injection auto</summary>
       <div class="grid2" id="autostat"><div class="k">etat</div><div>-</div></div>
-      <div class="row" style="margin-top:6px">
-        <button onclick="launchChrome()">Lancer le navigateur</button>
-        <button onclick="autoAction('inject')">Forcer</button>
-        <button onclick="autoAction('stop')">Stop</button>
+      <div class="row" style="margin-top:5px">
+        <button onclick="launchChrome()">lancer ome.tv</button>
+        <button onclick="installExt()">extension</button>
+        <button onclick="autoAction('stop')">stop</button>
       </div>
-      <pre style="margin-top:6px">le navigateur OmeTv s'ouvre avec le hook deja charge.
-injection au document-start via CDP, rien a coller.
-le canal passe par Runtime.addBinding : insensible au CSP
-et au blocage des fetch vers localhost (Local Network Access).</pre>
-    </div>
-    <div class="card techonly">
-      <h2>Signalisation OmeTV</h2>
-      <div id="signals"><pre class="mono">capture CDP Network en attente...</pre></div>
-    </div>
-    <div class="card techonly">
-      <h2>Hook manuel / SDP</h2>
-      <div class="row">
-        <button onclick="copyHook()">Copier le JS</button>
-        <button onclick="recon()">Recon OmeTV</button>
-      </div>
-      <textarea id="sdp" placeholder="colle ici un SDP (chrome://webrtc-internals)"></textarea>
-      <div class="row" style="margin-top:6px"><button onclick="analyzeSdp()">Analyser le SDP</button></div>
+      <pre style="margin-top:5px">l'extension injecte le hook au document-start dans ton Chrome habituel. pas de profil dedie, pas de port de debug, pas de drapeau : la permission camera deja accordee a ome.tv reste valable. une installation, une fois.</pre>
+    </details>
+    <details class="techonly"><summary>signalisation</summary><div id="signals"><pre class="mono">capture en attente...</pre></div></details>
+    <details class="techonly"><summary>hook / sdp</summary>
+      <div class="row"><button onclick="copyHook()">copier le JS</button><button onclick="recon()">recon</button><button onclick="exportReport()">rapport md</button></div>
+      <textarea id="sdp" placeholder="colle un SDP (chrome://webrtc-internals)"></textarea>
+      <div class="row" style="margin-top:4px"><button onclick="analyzeSdp()">analyser</button></div>
       <pre id="sdpout" class="mono"></pre>
-    </div>
-    <div class="card">
-      <h2>Pseudo / email</h2>
-      <input id="uname" placeholder="pseudo (sans @)" onkeydown="if(event.key==='Enter')enumUser()">
-      <div class="row" style="margin-top:6px"><button onclick="enumUser()">Scanner les pseudos</button></div>
-      <input id="eml" placeholder="email@domaine.tld" style="margin-top:6px" onkeydown="if(event.key==='Enter')checkEmail()">
-      <div class="row" style="margin-top:6px"><button onclick="checkEmail()">Verifier l'email</button></div>
+    </details>
+    <details><summary>pseudo / email</summary>
+      <div class="row"><input id="uname" placeholder="pseudo (sans @)" style="flex:1 1 110px" onkeydown="if(event.key==='Enter')enumUser()"><button onclick="enumUser()">scanner</button></div>
+      <div class="row" style="margin-top:4px"><input id="eml" placeholder="email@domaine.tld" style="flex:1 1 110px" onkeydown="if(event.key==='Enter')checkEmail()"><button onclick="checkEmail()">verifier</button></div>
       <pre id="osintout" class="mono"></pre>
-    </div>
-    <div class="card">
-      <h2>Enrichir une IP</h2>
-      <input id="ip" placeholder="1.2.3.4" onkeydown="if(event.key==='Enter')enrich()">
-      <div class="row" style="margin-top:6px"><button onclick="enrich()">Enrichir + ports</button></div>
+    </details>
+    <details><summary>enrichir une ip</summary>
+      <div class="row"><input id="ip" placeholder="1.2.3.4" style="flex:1 1 110px" onkeydown="if(event.key==='Enter')enrich()"><button onclick="enrich()">enrichir</button></div>
       <pre id="ipout" class="mono"></pre>
-    </div>
-    <div class="card">
-      <h2>Rapport</h2>
-      <pre id="report" class="mono">-</pre>
-    </div>
+    </details>
+    <details><summary>rapport</summary><pre id="report" class="mono">-</pre></details>
   </aside>
 </main>
 <script>
 function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})}
 function api(p,b){return fetch(p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b||{})}).then(r=>r.json())}
-function copyHook(){fetch("/hook.js").then(r=>r.text()).then(t=>{navigator.clipboard.writeText(t);alert("Hook copie ("+t.length+" octets). Colle-le dans la console de ome.tv.")})}
-function autoAction(a){api("/api/autoinject",{action:a}).then(r=>{tick()})}
-function launchChrome(){document.getElementById("auto").textContent="lancement...";api("/api/autoinject",{action:"launch"}).then(r=>{tick()})}
-function recon(){api("/api/recon").then(r=>{document.getElementById("report").textContent=JSON.stringify(r,null,1).slice(0,3000)})}
-function exportReport(){api("/api/export").then(r=>{document.getElementById("report").textContent=(r.path||r.error)})}
-function exportHtml(){api("/api/export/html").then(r=>{document.getElementById("report").textContent=(r.path||r.error);if(r.url)window.open(r.url,"_blank")})}
-function analyzeSdp(){api("/api/sdp",{sdp:document.getElementById("sdp").value}).then(r=>{document.getElementById("sdpout").textContent=JSON.stringify(r,null,1).slice(0,4000)})}
+function copyHook(){fetch("/hook.js").then(r=>r.text()).then(t=>{navigator.clipboard.writeText(t);alert("Hook copie ("+t.length+" octets).")})}
+function autoAction(a){api("/api/autoinject",{action:a}).then(function(){tick()})}
+function launchChrome(){document.getElementById("auto").textContent="lancement...";api("/api/autoinject",{action:"launch"}).then(function(){tick()})}
+function installExt(){
+  api("/api/autoinject",{action:"install"}).then(function(r){
+    var rp=document.getElementById("report");
+    if(rp)rp.textContent=(r.steps||[]).join("\n")+(r.path?("\n\n"+r.path):"");
+    tick()});
+}
+function recon(){api("/api/recon").then(function(r){document.getElementById("report").textContent=JSON.stringify(r,null,1).slice(0,3000)})}
+function exportReport(){api("/api/export").then(function(r){document.getElementById("report").textContent=(r.path||r.error)})}
+function exportHtml(){api("/api/export/html").then(function(r){document.getElementById("report").textContent=(r.path||r.error);if(r.url)window.open(r.url,"_blank")})}
+function analyzeSdp(){api("/api/sdp",{sdp:document.getElementById("sdp").value}).then(function(r){document.getElementById("sdpout").textContent=JSON.stringify(r,null,1).slice(0,4000)})}
 function enumUser(){var u=document.getElementById("uname").value.trim();if(!u)return;
  document.getElementById("osintout").textContent="scan...";
- api("/api/osint/username",{username:u}).then(r=>{document.getElementById("osintout").textContent=r.results?r.results.map(x=>(x.verdict==="present"?"[+] ":x.verdict==="absent"?"[-] ":"[?] ")+x.site+"  "+x.url).join("\n"):JSON.stringify(r)})}
+ api("/api/osint/username",{username:u}).then(function(r){document.getElementById("osintout").textContent=r.results?r.results.map(function(x){return (x.verdict==="present"?"[+] ":x.verdict==="absent"?"[-] ":"[?] ")+x.site+"  "+x.url}).join("\n"):JSON.stringify(r)})}
 function checkEmail(){var e=document.getElementById("eml").value.trim();if(!e)return;
- api("/api/osint/email",{email:e}).then(r=>{document.getElementById("osintout").textContent=JSON.stringify(r,null,1)})}
+ api("/api/osint/email",{email:e}).then(function(r){document.getElementById("osintout").textContent=JSON.stringify(r,null,1)})}
 function enrich(){var ip=document.getElementById("ip").value.trim();if(!ip)return;
- document.getElementById("ipout").textContent="requetes RDAP + BGP + multi-geo + ports ...";
- api("/api/enrich",{ip:ip,deep:true}).then(r=>{document.getElementById("ipout").textContent=JSON.stringify(r,null,1)})}
-function reverseFile(name){
- document.getElementById("ipout").textContent="reverse "+name+" ...";
- api("/api/reverse",{file:name}).then(r=>{
-   var lines=(r.engines||[]).map(e=>e.engine+": "+(e.url||("[erreur] "+e.error)));
-   document.getElementById("ipout").textContent=lines.join("\n");
-   var hit=(r.engines||[]).filter(e=>e.url)[0];
-   if(hit) window.open(hit.url,"_blank");
- })}
+ document.getElementById("ipout").textContent="RDAP + BGP + multi-geo + ports ...";
+ api("/api/enrich",{ip:ip,deep:true}).then(function(r){document.getElementById("ipout").textContent=JSON.stringify(r,null,1)})}
 
 function row(k,v){if(v===null||v===undefined||v===""||v==="None")return "";return '<div class="k">'+esc(k)+'</div><div>'+esc(v)+'</div>'}
+function mmss(s){s=String(s||"");return s.length>=19?s.slice(11,19):s}
+
+var SEL=null,_ids=[];
+function pick(i){SEL=_ids[i]||null;tick()}
+
+function peerCard(id,d){
+  var c0=(d.connections||[])[0]||{};
+  var best=d.best_frame
+    ?'<a href="/frames/'+esc(d.best_frame)+'" target="_blank"><img class="best" src="/frames/'+esc(d.best_frame)+'"></a>'
+    :'<div class="mono" style="width:186px">pas de frame nette</div>';
+  var revs=(d.reverse||[]).map(function(r){
+    return (r.engines||[]).map(function(e){return e.url?'<a href="'+esc(e.url)+'" target="_blank">'+esc(e.engine)+'</a>':""})
+      .filter(Boolean).join(" · ")}).filter(Boolean).join(" · ");
+  var matches=(d.people_matches||[]).map(function(m){
+    return '<div class="emailrow"><span>'+esc(m.session)+' · '+esc(m.when)+'</span>'
+      +'<span class="badge">'+esc(m.verdict)+' '+esc(m.distance)+'</span></div>'}).join("");
+
+  var emails=(d.emails||[]).map(function(e){
+    return '<div class="emailrow"><span>'+esc(e.email)+'</span><span><span class="badge '
+      +(e.confidence==="directe"?"directe":"")+'">'+esc(e.confidence)+'</span> '+esc(e.kind)+'</span></div>'}).join("");
+
+  var lg=d.login||{},dir=d.directory||{},ua=lg.userid_analysis||{},idn=d.identity||{},idr=d.identity_report||{},er=d.email_report||{};
+  var det=(lg.detected_providers||[]).map(function(p){return '<span class="badge">'+esc(p.label)+' x'+esc(p.hits)+'</span>'}).join(" ");
+  var decl=lg.declared||{};
+  var opts=Object.keys(PROVIDER_LABELS).map(function(k){
+    return '<option value="'+esc(k)+'"'+(lg.active_provider===k?' selected':'')+'>'+esc(PROVIDER_LABELS[k])+'</option>'}).join("");
+  var piv=(lg.pivots||[]).map(function(l){
+    return l.url?'<a href="'+esc(l.url)+'" target="_blank" title="'+esc(l.note||"")+'">'+esc(l.name)+'</a>'
+                :'<span class="mono">'+esc(l.note||l.name)+'</span>'}).join(" · ");
+  var uid=(lg.peer_fields&&Object.keys(lg.peer_fields).length)
+    ?Object.keys(lg.peer_fields).map(function(k){return '<span class="badge">'+esc(k)+'='+esc(String(lg.peer_fields[k]).slice(0,24))+'</span>'}).join(" ")
+    :'<span class="mono">aucun champ de compte dans les frames</span>';
+  var eracc=(er.accounts||[]).map(function(a){
+    return '<a href="'+esc(a.url)+'" target="_blank">'+esc(a.service)+(a.label?' — '+esc(a.label):'')+'</a>'}).join(" · ");
+  var nameVal=decl.name||((idn.first||"")+" "+(idn.last||"")).trim();
+  var plats=(d.platforms||[]).map(function(p){return '<a href="'+esc(p.url)+'" target="_blank">'+esc(p.site)+'</a>'}).join(" · ");
+
+  var hunt=dir.hunt||{};
+  var acc=d.account||{};
+  var accProf=acc.profile||{};
+  var accStatus=acc.status||"sans-identifiant";
+  var accBody;
+  if(accStatus==="exact"){
+    accBody='<table>'
+      +'<tr><td class="k">nom</td><td class="vital">'+esc(accProf.first||"")+' '+esc(accProf.last||"")+'</td></tr>'
+      +'<tr><td class="k">age</td><td>'+esc(accProf.age||"?")+' · '+esc(accProf.sex||"?")+'</td></tr>'
+      +'<tr><td class="k">ville</td><td>'+esc(accProf.city||"?")+' <span class="k">'+esc(accProf.country||"")+'</span></td></tr>'
+      +'<tr><td class="k">profil</td><td><a href="https://ome.tv'+esc(accProf.profile||"")+'" target="_blank">'+esc(accProf.id)+'</a>'
+        +(accProf.premium?' <span class="badge">premium</span>':'')+'</td></tr></table>'
+      +(accProf.avatar?'<a href="'+esc(accProf.avatar)+'" target="_blank"><img src="'+esc(accProf.avatar)+'" style="width:74px;border:1px solid var(--lin);border-radius:3px;margin-top:4px"></a>':'')
+      +'<div class="mono" style="margin-top:3px">jointure par identifiant — pas par visage, pas par pseudo</div>';
+  } else {
+    var scanWhy=(acc.scan&&acc.scan.error)?acc.scan.error:null;
+    accBody='<div class="mono">'+(acc.userid?"UserId "+esc(acc.userid)+" — ":"pas encore de UserId pair")+'</div>'
+      +(acc.uuid?'<div class="mono">identifiant interne '+esc(acc.uuid)+'</div>':'')
+      +'<div class="mono'+(scanWhy?" no":"")+'">'+esc(scanWhy||acc.why||"")+'</div>'
+      +((acc.scan)?'<div class="mono">'+(acc.scan.scanned||0)+' profils de '+esc(acc.scan.city||"?")
+        +' · index '+(acc.scan.indexed_before||0)+' -> '+(acc.scan.indexed_after||0)+'</div>':'')
+      +'<div class="row" style="margin-top:4px"><button onclick="findAccount(\''+esc(id)+'\')">resoudre le compte</button></div>';
+  }
+  var huntBody=dir.hunt_error?('<div class="mono no">'+esc(dir.hunt_error)+'</div>')
+    :dir.hunt_pending?'<div class="mono">balayage en cours...</div>'
+    :(hunt.ok===false&&hunt.error)?('<div class="mono no">'+esc(hunt.error)+'</div>')
+    :(hunt.matches&&hunt.matches.length)
+      ?'<table><tr><th>d</th><th>nom</th><th>age</th><th>ville</th><th>profil</th></tr>'
+        +hunt.matches.map(function(m){
+          return '<tr><td class="'+(m.distance<=6?'ok':'')+'">'+esc(m.distance)+'</td>'
+            +'<td>'+esc((m.first||"")+" "+(m.last||""))+'</td><td>'+esc(m.age||"")+'</td>'
+            +'<td>'+esc(m.city||"")+'</td><td><a href="'+esc(m.url||"#")+'" target="_blank">'+esc(m.id)+'</a>'
+            +(m.avatar?' · <a href="'+esc(m.avatar)+'" target="_blank">av</a>':'')+'</td></tr>'}).join("")+'</table>'
+      :(hunt.compared?'<div class="mono">'+esc(hunt.compared)+' avatars compares, rien sous le seuil '+esc(hunt.threshold||14)+'</div>':'');
+
+  var acc=d.access||{},accC=acc.candidates||{};
+  var dev=d.device||{},devId=dev.identity||{};
+  var conf=d.confidence||{};
+  var confblock=Object.keys(conf).map(function(k){return '<div class="k">'+esc(k.replace(/_/g," "))+'</div><div>'+esc(conf[k])+'</div>'}).join("");
+
+  var conns=(d.connections||[]).map(function(c){
+    var pv=(c.pivots||[]).map(function(l){return '<a href="'+esc(l.url)+'" target="_blank">'+esc(l.name)+'</a>'}).join(" · ");
+    return '<div class="blk" style="margin-top:4px"><b class="t">'+esc(c.ip)
+      +' <span class="pill">'+(c.candidate_type||"")+'</span></b><div class="grid2">'
+      +row("pays",c.country)+row("region",c.region)+row("ville",c.city)+row("cp",c.zip)
+      +row("coords",(c.coords&&c.coords[0]!=null)?c.coords[0]+", "+c.coords[1]:"")
+      +row("fai",c.isp)+row("org",c.org)+row("as",c["as"])+row("titulaire",c.as_holder)
+      +row("bloc",c.netblock)+row("netname",c.netname)+row("fuseau",c.timezone)
+      +row("heure",c.local_time?(c.local_time.time||"")+" ("+esc(c.local_time.method)+")":"")
+      +row("rdns",c.rdns)+row("mobile",c.mobile===true?"oui":(c.mobile===false?"non":""))
+      +row("proxy",c.proxy===true?"oui (vpn)":(c.proxy===false?"non":""))
+      +row("hebergeur",c.hosting===true?"datacenter":"")
+      +'</div>'+(pv?'<div class="mono">'+pv+'</div>':'')+'</div>'}).join("");
+
+  return '<div class="card">'
+    +'<div class="cardhead"><b class="acc">PERSONNE EN FACE</b>'
+      +'<span class="pill">'+esc(id)+'</span>'
+      +'<span class="pill">'+(d.first_seen?("vu "+esc(d.first_seen.slice(11,19))):"")+'</span>'
+      +(c0.city?'<span class="pill">'+esc(c0.city)+'</span>':'')
+      +(c0.ip?'<span class="pill">'+esc(c0.ip)+'</span>':'')
+      +'<span style="flex:1"></span><span class="tag mono">'+esc(d.last_seen||"")+'</span></div>'
+    +'<div class="dossier">'
+      +'<div>'+best
+        +(d.dhash?'<div class="mono">dhash '+esc(d.dhash)+'</div>':'')
+        +(revs?'<div class="mono">reverse : '+revs+'</div>':'')
+        +(matches?'<div style="margin-top:5px"><b class="acc" style="font-size:10px">MEME PERSONNE</b>'+matches+'</div>':'')
+      +'</div>'
+      +'<div><div class="grid2">'
+        +row("chemin",d.path_label)+row("client",d.client)
+        +row("codecs",(d.codecs||[]).join(", "))
+        +row("video",d.video?(d.video.width+"x"+d.video.height+" @ "+(d.video.fps||0)+" fps"):"")
+        +row("empreinte",d.fingerprint)
+      +'</div>'
+      +'<div class="cols">'
+        +'<div class="blk"><b class="t">ACCES RESEAU DU PAIR</b>'
+          +'<div class="mono"><b>'+esc(acc.label||"inconnu")+'</b> '+esc(acc.confidence||"")+'</div>'
+          +(acc.evidence&&acc.evidence.length?'<div class="mono">'+esc(acc.evidence.slice(0,4).join(" - "))+'</div>':'')
+          +'<div class="mono">candidats host '+esc(accC.host||0)+' - srflx '+esc(accC.srflx||0)
+            +' - relay '+esc(accC.relay||0)+(acc.lan?' - LAN '+esc(acc.lan):'')+'</div>'
+        +'</div>'
+        +'<div class="blk"><b class="t">APPAREIL &amp; BOX</b>'
+          +'<div class="mono"><b>'+esc(dev.summary||"inconnu")+'</b></div>'
+          +'<div class="mono">appareil '+esc(dev.device_ip||dev.mdns||"IP LAN non transmise")
+            +(dev.gateway_guess&&dev.gateway_guess.length?' - passerelle '+esc(dev.gateway_guess[0]):'')
+            +(dev.box_brand?' - '+esc(dev.box_brand):'')+'</div>'
+          +'<div class="mono">'+esc((dev.evidence||[]).slice(0,3).join(" | "))+'</div>'
+          +(devId.first?'<div class="mono">nom annuaire : '+esc(devId.first||"")+' '+esc(devId.last||"")
+            +(devId.age?' - '+esc(devId.age)+' ans':'')+(devId.city?' - '+esc(devId.city):'')+'</div>':'')
+          +'<div class="mono no">email : non transmis par OmeTV</div>'
+        +'</div>'
+        +'<div class="blk"><b class="t">MOYEN DE CONNEXION</b>'
+          +'<div class="mono"><b>'+esc(lg.active_label||"inconnu")+'</b> — '+esc(lg.evidence||"")+'</div>'
+          +(det?'<div class="mono">frames : '+det+'</div>':'')
+          +(ua.kind?'<div class="mono">'+esc(lg.peer_userid||"")+' · '+esc(ua.kind)+' · '+esc(ua.note||"")+'</div>':'')
+          +'<div class="mono">'+uid+'</div>'
+          +'<div class="row" style="margin-top:4px">'
+            +'<select id="pr-'+esc(id)+'">'+opts+'</select>'
+            +'<input id="pn-'+esc(id)+'" placeholder="nom" value="'+esc(nameVal)+'" style="width:112px">'
+            +'<input id="pe-'+esc(id)+'" placeholder="email" value="'+esc(decl.email||d.email||"")+'" style="width:132px">'
+            +'<input id="pu-'+esc(id)+'" placeholder="pseudo" value="'+esc(decl.username||"")+'" style="width:92px">'
+            +'<button onclick="setProvider(\''+esc(id)+'\')">declarer</button>'
+            +'<button onclick="setEmail(\''+esc(id)+'\')">email</button>'
+          +'</div>'
+          +(piv?'<div class="mono" style="margin-top:3px">'+piv+'</div>':'')
+          +(er.verdict?'<div class="mono">'+esc(er.email||"")+' — '+esc(er.verdict)
+             +((er.smtp||{}).verdict?' · SMTP '+esc(er.smtp.verdict):'')+'</div>':'')
+          +(eracc?'<div class="mono">comptes : '+eracc+'</div>':'')
+        +'</div>'
+        +'<div class="blk"><b class="t">COMPTE OmeTV — JOINTURE PAR ID</b>'
+          +accBody
+        +'</div>'
+        +'<div class="blk"><b class="t">IDENTITE — NOM VERS COMPTE</b>'
+          +'<div class="row">'
+            +'<input id="f-'+esc(id)+'" placeholder="prenom" value="'+esc(idn.first||"")+'" style="width:78px">'
+            +'<input id="l-'+esc(id)+'" placeholder="nom" value="'+esc(idn.last||"")+'" style="width:78px">'
+            +'<input id="p-'+esc(id)+'" placeholder="pseudo" value="'+esc(idn.pseudo||"")+'" style="width:92px">'
+            +'<button onclick="setIdentity(\''+esc(id)+'\')">chercher</button>'
+          +'</div>'
+          +(idr.summary?'<div class="mono" style="margin-top:3px">plateformes '+(idr.summary.plateformes_presentes||0)
+             +' · emails '+(idr.summary.candidats||0)+' · gravatar '+(idr.summary.verifiees_gravatar||0)
+             +(idr.pending?' · en cours':'')+'</div>':'')
+          +(plats?'<div class="mono">'+plats+'</div>':'')
+        +'</div>'
+        +'<div class="blk"><b class="t">ANNUAIRE OmeTV</b>'
+          +'<div class="mono">ville '+(dir.city_id?(esc(c0.city||"")+" #"+dir.city_id):"inconnue")
+            +' · profondeur '+esc(dir.depth||150)+' · villes '+esc(dir.cities_known||0)+'</div>'
+          +'<div class="row" style="margin-top:3px">'
+            +'<input id="dc-'+esc(id)+'" placeholder="ville" value="'+esc(c0.city||"")+'" style="width:104px">'
+            +'<button onclick="findFace(\''+esc(id)+'\')">ce visage</button>'
+            +'<button onclick="dirSearch(\''+esc(id)+'\')">par prenom</button>'
+          +'</div>'
+          +'<div id="dirout-'+esc(id)+'" class="mono"></div>'
+          +huntBody
+        +'</div>'
+        +'<div class="blk"><b class="t">CONTACTS RESEAU</b>'
+          +(emails||'<div class="mono">aucun contact encore — WHOIS en fond</div>')
+        +'</div>'
+      +'</div></div>'
+    +'</div>'
+    +(conns?'<details style="margin:7px 0 0"><summary>connexion du pair</summary>'+conns+'</details>':'')
+    +'<details class="techonly" style="margin:7px 0 0"><summary>certitude</summary><div class="grid2">'+confblock+'</div></details>'
+    +'</div>';
+}
 
 function render(st){
   document.getElementById("selfip").textContent=st.self_ip||"inconnue";
   document.getElementById("ns").textContent=st.counts.sessions;
   document.getElementById("nf").textContent=st.counts.frames;
+  var na=document.getElementById("na"),natag=document.getElementById("natag");
+  if(na){na.textContent=st.counts.archived||0;
+    if(natag)natag.style.display=(st.counts.archived||0)?"":"none";}
   var a=st.autoinject||{};
-  document.getElementById("auto").textContent=(a.enabled?"ON":"OFF")+" "+((a.pages||0)+"pg");
+  document.getElementById("auto").textContent=(a.ext_online?"ext ON":"ext OFF");
   var ast=document.getElementById("autostat");
-  if(ast){ast.innerHTML='<div class="k">etat</div><div class="'+(a.enabled?"ok":"no")+'">'+(a.enabled?"actif":"inactif")+'</div>'
+  if(ast){ast.innerHTML='<div class="k">extension</div><div class="'+(a.ext_online?"ok":"no")+'">'
+      +(a.ext_online?"connectee":"absente")+'</div>'
+    +'<div class="k">version</div><div>'+esc(a.ext_version||"-")+'</div>'
+    +'<div class="k">dernier signe</div><div>'+esc(a.ext_seen||"-")+'</div>'
+    +'<div class="k">trames relayees</div><div>'+esc(a.ext_frames||0)+'</div>'
+    +'<div class="k">mode</div><div>'+(a.mode==="debug"?"profil dedie":"Chrome habituel")+'</div>'
     +'<div class="k">navigateur</div><div>'+esc(a.browser||"non detecte")+'</div>'
-    +'<div class="k">port debug</div><div>'+esc(a.debug_port||"")+'</div>'
-    +'<div class="k">pages ome.tv</div><div>'+esc(a.pages||0)+'</div>'
-    +'<div class="k">sockets cdp</div><div>'+esc(a.attached||0)+'</div>'
-    +'<div class="k">canal</div><div class="'+(a.attached?"ok":"")+'">'+(a.attached?"binding CDP":"aucun")+'</div>'
-    +'<div class="k">derniere action</div><div>'+esc(a.last||"-")+'</div>'
+    +'<div class="k">dernier</div><div>'+esc(a.last||"-")+'</div>'
     +'<div class="k">erreur</div><div class="no">'+esc(a.error||"-")+'</div>';}
-  var host=document.getElementById("sessions");
-  var ids=Object.keys(st.sessions).filter(function(id){
-    var s=st.sessions[id],d=s.dossier||{};
-    return (d.connections||[]).length>0||(d.frames||[]).length>0;
+
+  _ids=Object.keys(st.sessions).filter(function(id){
+    if(st.sessions[id].closed)return false;
+    var d=st.sessions[id].dossier||{},lg=d.login||{},idv=d.identity||{},ac=d.account||{};
+    return (d.connections||[]).length>0||(d.frames||[]).length>0
+      ||lg.declared||(lg.detected_providers||[]).length>0||lg.peer_userid
+      ||idv.first||idv.last||idv.pseudo||(ac.userid)||(d.directory&&d.directory.hunt);
   });
-  if(!ids.length){host.innerHTML='<pre class="mono">En attente d un match.</pre>';}
-  else{
-    host.innerHTML=ids.slice(-4).reverse().map(function(id){
-      var s=st.sessions[id],d=s.dossier||{};
-      var best=d.best_frame?'<a href="/frames/'+esc(d.best_frame)+'" target="_blank"><img class="best" src="/frames/'+esc(d.best_frame)+'"></a>'
-        :'<div class="mono" style="width:230px">pas encore de frame nette</div>';
-      var conns=(d.connections||[]).map(function(c){
-        var piv=(c.pivots||[]).map(function(l){return '<a href="'+esc(l.url)+'" target="_blank">'+esc(l.name)+'</a>'}).join(" · ");
-        return '<div class="peerbox"><div class="ip">'+esc(c.ip)+'</div><div class="grid2">'
-          +row("pays",c.country)+row("region",c.region)+row("ville",c.city)
-          +row("code postal",c.zip)+row("coords",(c.coords&&c.coords[0]!=null)?c.coords[0]+", "+c.coords[1]:"")
-          +row("FAI",c.isp)+row("organisme",c.org)+row("AS",c["as"])
-          +row("proprietaire AS",c.as_holder)+row("bloc",c.netblock)+row("netname",c.netname)
-          +row("fuseau",c.timezone)+row("heure chez lui",c.local_time?(c.local_time.time||"")+" ("+esc(c.local_time.method)+")":"")
-          +row("rDNS",c.rdns)
-          +row("mobile",c.mobile===true?"oui":(c.mobile===false?"non":""))
-          +row("proxy",c.proxy===true?"oui (VPN probable)":(c.proxy===false?"non":""))
-          +row("hebergeur",c.hosting===true?"oui (datacenter)":"")
-          +'</div><div class="pl">'+piv+'</div></div>';
-      }).join("");
-      var emails=(d.emails||[]).map(function(e){
-        return '<div class="emailrow"><span>'+esc(e.email)+'</span>'
-          +'<span><span class="badge '+(e.confidence==="directe"?"directe":"faible")+'">'+esc(e.confidence)+'</span> '+esc(e.kind)+'</span></div>';
-      }).join("");
-      var emailblock=emails||'<div class="mono">aucun contact reseau encore. l enquete WHOIS tourne en fond.</div>';
-      var matches=(d.people_matches||[]).map(function(m){
-        return '<div class="emailrow"><span>'+esc(m.session)+' le '+esc(m.when)+'</span>'
-          +'<span><span class="badge">'+esc(m.verdict)+' · distance '+esc(m.distance)+'</span></span></div>';
-      }).join("");
-      var revs=(d.reverse||[]).map(function(r){
-        return (r.engines||[]).map(function(e){
-          return e.url?'<a href="'+esc(e.url)+'" target="_blank">'+esc(e.engine)+'</a>':'';
-        }).filter(Boolean).join(" · ");
-      }).filter(Boolean).join(" · ");
-      var conf=d.confidence||{};
-      var confblock=Object.keys(conf).map(function(k){
-        return '<div class="k">'+esc(k.replace(/_/g," "))+'</div><div>'+esc(conf[k])+'</div>';
-      }).join("");
-      var frames=(d.frames||[]).map(function(f){return '<a href="/frames/'+esc(f)+'" target="_blank"><img src="/frames/'+esc(f)+'"></a>'}).join("");
-      return '<div class="card" style="margin-bottom:10px">'
-        +'<div class="cardhead"><b class="acc">PERSONNE EN FACE</b> <span class="pill">'+esc(id)+'</span>'
-        +'<span class="pill">vu le '+esc((d.first_seen||"").split("T")[0])+'</span>'
-        +'<span class="tag">'+esc(d.last_seen||"")+'</span></div>'
-        +'<div class="dossier">'
-          +'<div>'+best
-            +(d.dhash?'<div class="mono" style="margin-top:4px">empreinte visage '+esc(d.dhash)+'</div>':'')
-            +(revs?'<div class="pl">reverse : '+revs+'</div>':'')
-            +(matches?'<div style="margin-top:8px"><b class="acc">MEME PERSONNE</b>'+matches+'</div>':'')
-          +'</div>'
-          +'<div>'
-            +'<div class="grid2">'
-              +row("chemin",d.path_label)
-              +row("type de client",d.client)
-              +row("codecs",(d.codecs||[]).join(", "))
-              +row("video",d.video?(d.video.width+"x"+d.video.height+" @ "+(d.video.fps||0)+" fps"):"")
-              +row("empreinte session",d.fingerprint)
-            +'</div>'
-            +'<div style="margin-top:8px"><b class="acc">CONTACTS RELIES A SA CONNEXION</b>'+emailblock+'</div>'
-            +(function(){
-              var idr=d.identity_report||{},idv=d.identity||{};
-              var plats=(d.platforms||[]).map(function(p){
-                return '<a href="'+esc(p.url)+'" target="_blank">'+esc(p.site)+'</a>'}).join(" · ");
-              return '<div class="idbox" style="margin-top:10px"><b class="acc">IDENTITE CONNUE — LA CHAINE NOM -> COMPTE</b>'
-                +'<div class="row" style="margin-top:4px">'
-                +'<input id="f-'+esc(id)+'" placeholder="prenom" value="'+esc(idv.first||"")+'" style="width:110px">'
-                +'<input id="l-'+esc(id)+'" placeholder="nom" value="'+esc(idv.last||"")+'" style="width:110px">'
-                +'<input id="p-'+esc(id)+'" placeholder="pseudo" value="'+esc(idv.pseudo||"")+'" style="width:130px">'
-                +'<button style="padding:2px 8px;font-size:11px" onclick="setIdentity(\''+esc(id)+'\')">chercher</button>'
-                +'</div>'
-                +(idr.summary?('<div class="mono" style="margin-top:4px">plateformes '
-                    +(idr.summary.plateformes_presentes||0)+' · candidats email '
-                    +(idr.summary.candidats||0)+' · avatars existants '
-                    +(idr.summary.verifiees_gravatar||0)+(idr.pending?' · enquete en cours':'')+'</div>'):'')
-                +(plats?'<div class="pl">'+plats+'</div>':'')
-                +'</div>';
-            })()
-            +'<div style="margin-top:8px" class="techonly"><b class="acc">CERTITUDE</b><div class="grid2">'+confblock+'</div></div>'
-          +'</div>'
-        +'</div>'
-        +(conns?'<div style="margin-top:8px">'+conns+'</div>':'')
-        +(frames?'<div class="frames" style="margin-top:8px">'+frames+'</div>':'')
-        +'</div>';
-    }).join("");
-  }
-  document.getElementById("frames").innerHTML=(st.frames||[]).map(function(f){
+  if(SEL&&_ids.indexOf(SEL)<0)SEL=null;
+  if(!SEL&&_ids.length)SEL=_ids[_ids.length-1];
+
+  var host=document.getElementById("sessions");
+  host.innerHTML=_ids.length
+    ?_ids.slice(-9).reverse().map(function(id,i){
+       var d=st.sessions[id].dossier||{},c=(d.connections||[])[0]||{},lg=d.login||{};
+       var lab=c.ip||lg.active_label||((d.best_frame)?"frame":"session");
+       var idx=_ids.indexOf(id);
+       return '<span class="chip'+(id===SEL?" on":"")+'" onclick="pick('+idx+')" title="'+esc(id)+'">'
+         +esc(lab)+' <span class="k">'+esc((d.first_seen||"").slice(11,16))+'</span></span>'}).join("")
+    :'<span class="mono">en attente d un match</span>';
+
+  document.getElementById("peer").innerHTML=SEL?peerCard(SEL,st.sessions[SEL].dossier||{}):"";
+  document.getElementById("frames").innerHTML=(st.frames||[]).slice(-30).reverse().map(function(f){
     return '<a href="/frames/'+esc(f.file)+'" target="_blank"><img src="/frames/'+esc(f.file)+'" title="'+esc(f.ts)+'"></a>'}).join("");
 }
+
 function renderSignals(sig){
   var host=document.getElementById("signals");
   if(!host)return;
   var ws=Object.keys(sig.ws||{});
   if(!ws.length&&!Object.keys(sig.keys||{}).length){
-    host.innerHTML='<pre class="mono">aucune frame de signalisation encore. le hook capture tout par CDP Network.</pre>';
+    host.innerHTML='<pre class="mono">aucune frame encore. capture CDP Network.</pre>';
     return;
   }
   var out='<div class="grid2">'
-    +row("octets recus",sig.bytes_in?sig.bytes_in+" o":"")+row("octets envoyes",sig.bytes_out?sig.bytes_out+" o":"")
-    +row("requetes",sig.requests||"")+row("frames total",sig.total_frames||"")
-    +'</div>';
+    +row("octets in",sig.bytes_in?sig.bytes_in+" o":"")+row("octets out",sig.bytes_out?sig.bytes_out+" o":"")
+    +row("requetes",sig.requests||"")+row("frames",sig.total_frames||"")+'</div>';
   if(ws.length){
-    out+='<div style="margin-top:8px"><b class="acc">ENDPOINTS WEBSOCKET</b></div><table><tr><th>url</th><th>frames</th><th>statut</th></tr>'
+    out+='<b class="acc" style="font-size:10px">ENDPOINTS</b><table><tr><th>url</th><th>fr</th><th>st</th></tr>'
       +ws.map(function(u){var m=sig.ws[u];var st=((m.response||{}).status||(m.request||{}).status||"-");
         return '<tr><td class="mono">'+esc(u)+'</td><td>'+esc(m.frames||0)+'</td><td class="'+(st==101?"ok":"")+'">'+esc(st)+'</td></tr>'}).join("")
       +'</table>';
   }
   var keys=Object.keys(sig.keys||{});
   if(keys.length){
-    out+='<div style="margin-top:8px"><b class="acc">CHAMPS EXTRAITS DE LA SIGNALISATION</b></div><table>'
-      +keys.sort().map(function(k){var v=(sig.keys[k]||[]).slice(0,4).join(" | ");
+    out+='<b class="acc" style="font-size:10px">CHAMPS</b><table>'
+      +keys.sort().map(function(k){var v=(sig.keys[k]||[]).slice(0,3).join(" | ");
         return '<tr><td class="k">'+esc(k)+'</td><td class="mono">'+esc(v)+'</td></tr>'}).join("")
       +'</table>';
   }
   var hosts=Object.keys(sig.hosts||{});
   if(hosts.length){
     hosts.sort(function(a,b){return sig.hosts[b].count-sig.hosts[a].count});
-    out+='<div style="margin-top:8px"><b class="acc">HOTES CONTACTES</b></div><table>'
-      +hosts.slice(0,16).map(function(h){var m=sig.hosts[h];
-        return '<tr><td class="mono">'+esc(h)+'</td><td>'+esc(m.count)+'</td></tr>'}).join("")
+    out+='<b class="acc" style="font-size:10px">HOTES</b><table>'
+      +hosts.slice(0,12).map(function(h){return '<tr><td class="mono">'+esc(h)+'</td><td>'+esc(sig.hosts[h].count)+'</td></tr>'}).join("")
       +'</table>';
   }
-  var fr=(sig.frames||[]).slice(-14).reverse();
+  var fr=(sig.frames||[]).slice(-10).reverse();
   if(fr.length){
-    out+='<div style="margin-top:8px"><b class="acc">FLUX (dernieres frames)</b></div><table><tr><th>sens</th><th>taille</th><th>entropie</th><th>contenu</th></tr>'
-      +fr.map(function(f){return '<tr><td class="'+(f.dir==="in"?"ok":"")+'">'+esc(f.dir)+'</td><td>'+esc(f.size)+'</td><td>'+esc(f.entropy||"-")+'</td><td class="mono">'+esc((f.preview||"").slice(0,90))+'</td></tr>'}).join("")
+    out+='<b class="acc" style="font-size:10px">FLUX</b><table><tr><th>sens</th><th>taille</th><th>H</th><th>contenu</th></tr>'
+      +fr.map(function(f){return '<tr><td class="'+(f.dir==="in"?"ok":"")+'">'+esc(f.dir)+'</td><td>'+esc(f.size)
+        +'</td><td>'+esc(f.entropy||"-")+'</td><td class="mono">'+esc((f.preview||"").slice(0,70))+'</td></tr>'}).join("")
       +'</table>';
   }
   host.innerHTML=out;
 }
+
 var _sigBusy=false;
+var PROVIDER_LABELS={facebook:"Facebook",google:"Google",apple:"Apple",vk:"VK",ok:"OK.ru",
+  instagram:"Instagram",tiktok:"TikTok",telegram:"Telegram",discord:"Discord",
+  email:"E-mail",phone:"Telephone",guest:"Invite (aucun compte)"};
+
+function setProvider(id){
+  var g=function(p){var e=document.getElementById(p+"-"+id);return e?e.value.trim():""};
+  api("/api/provider",{session:id,provider:g("pr"),name:g("pn"),email:g("pe"),username:g("pu")}).then(function(){tick()});
+}
+function setEmail(id){
+  var e=document.getElementById("pe-"+id);var v=e?e.value.trim():"";
+  if(!v||v.indexOf("@")<0)return;
+  api("/api/email",{session:id,email:v}).then(function(){tick()});
+}
+function findFace(id){
+  var c=document.getElementById("dc-"+id),o=document.getElementById("dirout-"+id);
+  if(o)o.textContent="balayage...";
+  api("/api/facehunt",{session:id,city:c?c.value.trim():""}).then(function(r){
+    if(o)o.textContent=r.ok?("lance — "+r.dhash):(r.error||"echec");
+    tick()});
+}
+function dirSearch(id){
+  var c=document.getElementById("dc-"+id),n=document.getElementById("pn-"+id),o=document.getElementById("dirout-"+id);
+  if(o)o.textContent="lecture...";
+  api("/api/directory",{name:n?n.value.trim():"",city:c?c.value.trim():"",cap:150,limit:25}).then(function(r){
+    if(!o)return;
+    if(!r.ok){o.textContent=r.error||"echec";return}
+    o.textContent=(r.matches||[]).map(function(m){
+      return (m.id+"  "+(m.first||"")+" "+(m.last||"")+"  "+(m.age||"")+"  "+(m.city||"")).trim()}).join("\n")
+      ||("rien sur "+(r.scanned||0)+" profils")});
+}
+function findAccount(id){
+  var c=document.getElementById("dc-"+id),o=document.getElementById("dirout-"+id);
+  if(o)o.textContent="balayage de sa ville...";
+  api("/api/account",{session:id,city:c?c.value.trim():"",cap:150}).then(function(r){
+    if(o)o.textContent=(r.status==="exact")
+      ?("compte exact - "+((r.profile||{}).first||"")+" "+((r.profile||{}).last||"")+" id "+((r.profile||{}).id||""))
+      :(r.status+" - "+((r.scan&&r.scan.scanned)||0)+" profils");
+    tick()});
+}
 function setIdentity(id){
-  var g=function(p){var e=document.getElementById(p+'-'+id);return e?e.value:""};
-  var body={session:id,first:g("f"),last:g("l"),pseudo:g("p")};
-  if(!body.first&&!body.last&&!body.pseudo)return;
-  fetch("/api/identity",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})
-    .then(function(){tick()});
+  var g=function(p){var e=document.getElementById(p+"-"+id);return e?e.value:""};
+  var b={session:id,first:g("f"),last:g("l"),pseudo:g("p")};
+  if(!b.first&&!b.last&&!b.pseudo)return;
+  fetch("/api/identity",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)}).then(function(){tick()});
 }
 function tickSig(){
-  if(_sigBusy)return; _sigBusy=true;
-  fetch("/api/signals").then(r=>r.json()).then(function(s){renderSignals(s);_sigBusy=false}).catch(function(){_sigBusy=false});
+  if(_sigBusy)return;_sigBusy=true;
+  fetch("/api/signals").then(function(r){return r.json()}).then(function(s){renderSignals(s);_sigBusy=false}).catch(function(){_sigBusy=false});
 }
-function tick(){fetch("/api/state").then(r=>r.json()).then(render).catch(()=>{});tickSig()}
+function tick(){fetch("/api/state").then(function(r){return r.json()}).then(render).catch(function(){});tickSig()}
 tick();setInterval(tick,2500);
 </script></body></html>
 """
@@ -3827,6 +6702,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        # L'UI est un seul document inline : la moindre copie en cache sert une
+        # version morte du script. Jamais de cache.
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.send_header("Pragma", "no-cache")
         self._cors()
         if extra:
             for key, val in extra.items():
@@ -3910,7 +6789,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         payload = self._body()
 
         if route in ("/api/harvest", "/api/frame", "/api/audio", "/api/plain"):
+            EXT_LINK["seen"] = time.time()
+            EXT_LINK["frames"] = (EXT_LINK.get("frames") or 0) + 1
             return self._send(200, route_hook(route, payload))
+
+        if route == "/api/hello":
+            EXT_LINK["seen"] = time.time()
+            EXT_LINK["version"] = str(payload.get("ext") or "")[:24] or None
+            with AUTO.lock:
+                AUTO.status["ext_online"] = True
+                AUTO.status["last"] = "extension connectee"
+                if AUTO.status.get("error") in ("extension absente", None):
+                    AUTO.status["error"] = None
+            return self._send(200, {"ok": True, "version": VERSION,
+                                    "api": "http://127.0.0.1:%d" % self.server.server_port})
 
         if route == "/api/enrich":
             ip = str(payload.get("ip") or "").strip()
@@ -3939,6 +6831,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._send(200, STORE.set_identity(
                 payload.get("session") or "default",
                 payload.get("first"), payload.get("last"), payload.get("pseudo")))
+
+        if route == "/api/provider":
+            return self._send(200, STORE.set_provider(
+                payload.get("session") or "default",
+                payload.get("provider"), payload.get("name"),
+                payload.get("email"), payload.get("username")))
+
+        if route == "/api/email":
+            return self._send(200, STORE.set_email(
+                payload.get("session") or "default", payload.get("email")))
+
+        if route == "/api/email/check":
+            return self._send(200, email_chain(str(payload.get("email") or ""),
+                                               verify_mail=bool(payload.get("smtp", True))))
+
+        if route == "/api/auth":
+            return self._send(200, auth_report(fresh=bool(payload.get("fresh"))))
+
+        if route == "/api/directory":
+            return self._send(200, directory_search(
+                name=payload.get("name"), city=payload.get("city"),
+                cap=int(payload.get("cap") or 400),
+                limit=int(payload.get("limit") or 40)))
+
+        if route == "/api/account":
+            return self._send(200, STORE.find_account(
+                payload.get("session") or "default",
+                city=payload.get("city"),
+                cap=int(payload.get("cap") or ANON_DEPTH)))
+
+        if route == "/api/facehunt":
+            return self._send(200, STORE.start_face_hunt(
+                payload.get("session") or "default",
+                city=payload.get("city"),
+                cap=int(payload.get("cap") or 400),
+                threshold=int(payload.get("threshold") or 14)))
 
         if route == "/api/osint/username":
             return self._send(200, username_enum(str(payload.get("username") or "")))
@@ -3990,7 +6918,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._send(200, AUTO.status_json())
             if action == "launch":
                 AUTO.start()
-                return self._send(200, AUTO.launch(payload.get("url") or "https://ome.tv/"))
+                return self._send(200, AUTO.launch(
+                    payload.get("url") or "https://ome.tv/",
+                    mode=str(payload.get("mode") or "own")))
+            if action == "install":
+                return self._send(200, install_extension(self.server.server_port))
             if action == "inject":
                 AUTO.cycle()
                 return self._send(200, AUTO.status_json())
@@ -4022,8 +6954,9 @@ def serve(port, open_browser=True, auto=True):
     real = port if attempt == 0 else port + attempt
     url = "http://127.0.0.1:%d" % real
     AUTO.set_port(real)
-    print(BANNER % {"url": url, "root": ROOT,
-                    "auto": "ON (extension + CDP 9222)" if auto else "OFF"})
+    ext = write_extension(real)
+    print(BANNER % {"url": url, "root": ROOT, "ext": ext,
+                    "auto": "ON (extension, Chrome par defaut)" if auto else "OFF"})
     threading.Thread(target=GEO.discover_self_ip, daemon=True).start()
     if auto:
         AUTO.start()
@@ -4047,9 +6980,11 @@ BANNER = r"""
   UI        : %(url)s
   Data      : %(root)s
   Hook      : %(url)s/hook.js
+  Extension : %(ext)s
   Auto      : %(auto)s
   ------------------------------------------------
-  le navigateur OmeTv s'ouvre tout seul, hook deja injecte
+  ton Chrome, ton profil, ta camera. l'extension fait le reste.
+  premier lancement : bouton "Extension" dans l'UI, une fois.
 """
 
 # --------------------------------------------------------------------------- #
@@ -4082,7 +7017,10 @@ def selftest():
     print("[2] extraction srflx/relay/mdns -> %s" % ("ok" if ok else "ECHEC"))
 
     pkt, txid = stun_binding_request()
-    assert len(pkt) == 20 and pkt[:2] == b"\x00\x01"
+    # pas d'assert : --optimize 2 les supprime, un test muet ne teste rien
+    if not (len(pkt) == 20 and pkt[:2] == b"\x00\x01"):
+        print("[3] entete STUN -> ECHEC (longueur %d)" % len(pkt))
+        ok = False
     ip_p = socket.inet_pton(socket.AF_INET, "203.0.113.9")
     xored = bytes(a ^ b for a, b in zip(ip_p, struct.pack("!I", STUN_MAGIC)))
     xport = 5555 ^ (STUN_MAGIC >> 16)
@@ -4246,6 +7184,222 @@ def selftest():
     print("[17] heure locale / fuseau -> %s" % ("ok" if tz_ok else "ECHEC"))
     ok &= bool(tz_ok)
 
+    # --- couche compte : forme du UserId, pivots, moyen de connexion -------
+    v4 = decode_userid("f47ac10b-58cc-4372-a567-0e02b2c3d479")
+    v4b = decode_userid("uSvvyjmj3azLC8tQvV7C_w")
+    junk = decode_userid("pas-un-identifiant")
+    uid_ok = (v4.get("kind") == "uuid" and v4.get("version") == 4
+              and v4b.get("kind") == "opaque16"
+              and junk.get("kind") == "opaque")
+    print("[18] forme du UserId -> %s (%s v%s / %s / %s)" % (
+        "ok" if uid_ok else "ECHEC", v4.get("kind"), v4.get("version"),
+        v4b.get("kind"), junk.get("kind")))
+    ok &= bool(uid_ok)
+
+    piv = provider_pivots("facebook", name="Jean Dupont", email="jean@x.fr")
+    detected = provider_detect("connect with facebook or google")
+    piv_ok = (len([p for p in piv if p.get("url")]) >= 4
+              and provider_pivots("myspace") == []
+              and any(d.get("provider") == "facebook" for d in detected))
+    print("[19] pivots par provider -> %s (%d liens)" % (
+        "ok" if piv_ok else "ECHEC", len([p for p in piv if p.get("url")])))
+    ok &= bool(piv_ok)
+
+    declared = login_block(
+        {"provider": {"provider": "google", "label": "Google", "name": "Marie Curie",
+                      "email": "marie@x.fr", "username": "mcurie"},
+         "peer_userid": "f47ac10b-58cc-4372-a567-0e02b2c3d479"},
+        {"own": {"UserId": "aaa"}, "peer": {"UserId": "bbb", "Gender": 1}})
+    login_ok = (declared.get("active_provider") == "google"
+                and declared.get("evidence", "").startswith("declare")
+                and declared.get("peer_fields", {}).get("Gender") == 1
+                and len(declared.get("pivots") or []) >= 3)
+    print("[20] moyen de connexion -> %s (%s)" % (
+        "ok" if login_ok else "ECHEC", declared.get("active_label")))
+    ok &= bool(login_ok)
+
+    # decodeur JPEG maison : une vignette construite a la main, hors reseau
+    mini = base64.b64decode(
+        "/9j/2wBDABAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ"
+        "EBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAALCAAgACABAREA/8QAGwAAAAAIAAAAAAAA"
+        "AAAAAAAAAAECAwQFBgf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAA/AANQag1BqDUGoNQagy5l"
+        "zLmXMuZcy7//2Q==")
+    msig = jpeg_signature(mini)
+    jpeg_ok = (msig["dhash"] == "000000002a2a2a2a" and msig["width"] == 32
+               and msig["components"] == 1)
+    print("[21] decodeur JPEG DC sans PIL -> %s (%s, %dx%d)" % (
+        "ok" if jpeg_ok else "ECHEC", msig["dhash"], msig["width"], msig["height"]))
+    ok &= bool(jpeg_ok)
+
+    pl = PlainLog()
+    pl.add("in", '{"UserId":"peer-1","Gender":2,"Country":"FR"}')
+    pl.add("out", 'L{"FirstLogin":true,"UserId":"moi"}')
+    plsnap = pl.snapshot()
+    plain_ok = (plsnap["peer"].get("UserId") == "peer-1"
+                and plsnap["peer"].get("Gender") == 2
+                and plsnap["own"].get("UserId") == "moi")
+    print("[22] capture en clair (TextEncoder) -> %s (%s)" % (
+        "ok" if plain_ok else "ECHEC", plsnap["peer"].get("Country")))
+    ok &= bool(plain_ok)
+
+    saved_cities = dict(CITY_INDEX)
+    try:
+        CITY_INDEX.clear()
+        CITY_INDEX["Paris"] = 264341084
+        cities_save(force=True)
+        CITY_INDEX.clear()
+        villes = cities_load()
+        city_ok = villes >= 1 and city_id_cached("Paris") == 264341084
+    finally:
+        # on remet la vraie table et on reecrit le cache tel qu'il etait
+        CITY_INDEX.clear()
+        CITY_INDEX.update(saved_cities)
+        cities_save(force=True)
+    print("[23] table ville -> cityId persistee -> %s" % ("ok" if city_ok else "ECHEC"))
+    ok &= bool(city_ok)
+
+    # [24] jointure compte : UserId du lobby -> profil d'annuaire
+    avatar_url = ("https://cdn.ometv.chat/uploads/users/"
+                  "feffad5b-7940-4bdd-8e4d-9053f6392164/thumb_1795615502.jpg")
+    avatar_uuid = uuid_from_avatar(avatar_url)
+    uid_peer = "_v-tW3lAS92OTZBT9jkhZA"
+    decoded, form = uuid_from_userid(uid_peer)
+    saved_uuids = dict(UUID_INDEX)
+    try:
+        UUID_INDEX.clear()
+        uuid_index_users([{"id": 1, "firstName": "Test", "lastName": "Pair",
+                           "city": "Agonac", "croppedAvatar": avatar_url,
+                           "profile_path": "/id1"}], persist=False)
+        joined = peer_account(uid_peer)
+        mismatch = peer_account("uSvvyjmj3azLC8tQvV7C_w")
+    finally:
+        UUID_INDEX.clear()
+        UUID_INDEX.update(saved_uuids)
+    account_ok = (avatar_uuid == decoded
+                  and (joined.get("profile") or {}).get("id") == 1
+                  and joined.get("status") == "exact"
+                  and mismatch.get("status") == "absent-index")
+    print("[24] jointure compte (UserId -> profil) -> %s (%s)" % (
+        "ok" if account_ok else "ECHEC", form))
+    ok &= bool(account_ok)
+
+    # [25] extension : manifest v3 + relais par service worker
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        ext_dir = write_extension(8765, target=tmp)
+        man = load_json(os.path.join(ext_dir, "manifest.json"), {})
+        sw = ""
+        try:
+            with open(os.path.join(ext_dir, "sw.js"), encoding="utf-8") as fh:
+                sw = fh.read()
+        except OSError:
+            pass
+        ext_ok = (man.get("manifest_version") == 3
+                  and (man.get("background") or {}).get("service_worker") == "sw.js"
+                  and "chrome.runtime.onMessage" in sw
+                  and "127.0.0.1:8765" in sw
+                  and "8781" in sw
+                  and os.path.isfile(os.path.join(ext_dir, "bridge.js"))
+                  and os.path.isfile(os.path.join(ext_dir, "hook.js")))
+    print("[25] extension (service worker + hook) -> %s" % ("ok" if ext_ok else "ECHEC"))
+    ok &= bool(ext_ok)
+
+    # [26] skip : nouveau pair = ancienne session fermee, plus de fiche fantome
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = (STORE.path, STORE.sessions, STORE.pages, STORE.alias)
+        STORE.path = os.path.join(tmp, "state.json")
+        STORE.sessions, STORE.pages, STORE.alias = {}, {}, {}
+        try:
+            def _sdp(fp, ufrag, ip):
+                return ("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+                        "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+                        "a=fingerprint:sha-256 %s\r\na=ice-ufrag:%s\r\n"
+                        "a=candidate:1 1 udp 2122260223 %s 5555 typ srflx "
+                        "raddr 0.0.0.0 rport 0\r\n" % (fp, ufrag, ip))
+
+            page = "pg-selftest"
+            STORE.add({"type": "pc", "page": page,
+                       "data": {"id": "pcA", "config": {}}})
+            STORE.add({"type": "sdp", "page": page,
+                       "data": {"id": "pcA", "origin": "remote",
+                                "sdp": _sdp("AA:BB", "uf1", "198.51.100.7")}})
+            STORE.add({"type": "pc", "page": page,
+                       "data": {"id": "pcB", "config": {}}})
+            STORE.add({"type": "sdp", "page": page,
+                       "data": {"id": "pcB", "origin": "remote",
+                                "sdp": _sdp("CC:DD", "uf2", "198.51.100.8")}})
+            skip_ok = (STORE.sessions["pcA"].get("closed_at") is not None
+                       and STORE.cancelled("pcA")
+                       and not STORE.cancelled("pcB")
+                       and STORE.pages.get(page) == "pcB")
+            # meme PC reutilise : la nouvelle empreinte DTLS doit tourner la fiche
+            STORE.add({"type": "sdp", "page": page,
+                       "data": {"id": "pcB", "origin": "remote",
+                                "sdp": _sdp("EE:FF", "uf3", "198.51.100.9")}})
+            rotated = STORE.alias.get("pcB")
+            skip_ok = bool(skip_ok and rotated
+                           and STORE.sessions["pcB"].get("closed_at")
+                           and STORE.pages.get(page) == rotated
+                           and [c["address"] for c in STORE.sessions[rotated]["candidates"]]
+                           == ["198.51.100.9"])
+        finally:
+            STORE.path, STORE.sessions, STORE.pages, STORE.alias = saved
+    print("[26] skip -> nouvelle session -> %s" % ("ok" if skip_ok else "ECHEC"))
+    ok &= bool(skip_ok)
+
+    # [27] acces reseau : LAN, cellulaire CGNAT, datacenter
+    def _cand(addr, ctype, scope):
+        return {"address": addr, "type": ctype, "scope": scope, "origin": "remote"}
+
+    lan_session = {"candidates": [_cand("192.168.1.24", "host", "lan"),
+                                  _cand("203.0.113.9", "srflx", "wan")],
+                   "peer": {"remote": {"candidate_type": "srflx",
+                                       "protocol": "udp", "port": 5000}}}
+    lan_conn = [{"ip": "203.0.113.9", "mobile": False, "proxy": False,
+                 "hosting": False, "isp": "Orange", "as_holder": "Orange SAS"}]
+    cell_session = {"candidates": [_cand("100.64.7.9", "srflx", "wan")],
+                    "peer": {"remote": {"candidate_type": "relay",
+                                        "relay": "turn:relay.example:3478"}}}
+    cell_conn = [{"ip": "100.64.7.9", "mobile": True, "proxy": False,
+                  "hosting": False, "isp": "Orange", "as_holder": "Orange SAS"}]
+    dc_conn = [{"ip": "198.51.100.9", "mobile": False, "proxy": False,
+                "hosting": True, "isp": "OVH", "as_holder": "OVH SAS"}]
+    a_lan = access_block(lan_session, lan_conn)
+    a_cell = access_block(cell_session, cell_conn)
+    a_dc = access_block({"candidates": [], "peer": {}}, dc_conn)
+    access_ok = (a_lan["kind"] == "lan" and "Wi-Fi" in a_lan["label"]
+                 and a_lan["lan"] == "192.168.1.24"
+                 and a_cell["kind"] == "cellular" and a_cell["cgnat"]
+                 and a_cell["relay_used"]
+                 and a_dc["kind"] == "datacenter" and a_dc["confidence"] == "fiable")
+    print("[27] acces reseau (LAN/cellulaire/datacenter) -> %s"
+          % ("ok" if access_ok else "ECHEC"))
+    ok &= bool(access_ok)
+
+    # [28] appareil/box : IP LAN, passerelle deduite, marque, identite, email
+    dev_cands = [{"address": "192.168.1.24", "type": "host", "scope": "lan",
+                  "origin": "remote", "port": 5000},
+                 {"address": "203.0.113.9", "type": "srflx", "scope": "wan",
+                  "origin": "remote", "port": 5000}]
+    dev_conn = [{"ip": "203.0.113.9", "isp": "Orange", "org": "Orange",
+                 "rdns": "1-2-3-4.abo.orange.fr", "as_holder": "Orange SAS",
+                 "mobile": False}]
+    dev_acct = {"status": "exact",
+                "profile": {"first": "Dylan", "last": "M", "age": 29,
+                            "city": "Agonac"}}
+    dv = device_block({"candidates": dev_cands, "peer": {}}, dev_conn, dev_acct)
+    dev_ok = (dv["device_ip"] == "192.168.1.24"
+              and dv["gateway_guess"] == ["192.168.1.1"]
+              and "Livebox" in (dv["box_brand"] or "")
+              and dv["public_ip"] == "203.0.113.9"
+              and dv["identity"].get("first") == "Dylan"
+              and dv["email"]["value"] is None
+              and dv["residential"])
+    print("[28] appareil/box (LAN, passerelle, marque, identite) -> %s"
+          % ("ok" if dev_ok else "ECHEC"))
+    ok &= bool(dev_ok)
+
     print("\n%s" % ("SELFTEST OK" if ok else "SELFTEST ECHEC"))
     return 0 if ok else 1
 
@@ -4276,9 +7430,11 @@ def main(argv=None):
                         help="avec --ip : RDAP + BGP + multi-geo")
     parser.add_argument("--hook", action="store_true")
     parser.add_argument("--extension", action="store_true",
-                        help="ecrit l'extension et affiche son chemin")
+                        help="installe l'extension (dossier + chrome://extensions)")
+    parser.add_argument("--profile-debug", action="store_true",
+                        help="force l'ancien mode : profil dedie + port de debug")
     parser.add_argument("--launch", action="store_true",
-                        help="lance le navigateur OmeTv avec hook deja charge")
+                        help="ouvre ome.tv dans ton Chrome habituel")
     parser.add_argument("--sdp", metavar="FILE")
     parser.add_argument("--ip", metavar="ADDR")
     parser.add_argument("--scan", action="store_true")
@@ -4293,12 +7449,12 @@ def main(argv=None):
         return selftest()
 
     if args.extension:
-        print(write_extension(args.port))
+        print(json.dumps(install_extension(args.port), indent=2, ensure_ascii=False))
         return 0
 
     if args.launch:
         AUTO.set_port(args.port)
-        out = AUTO.launch()
+        out = AUTO.launch(mode="debug" if args.profile_debug else "own")
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0 if out.get("ok") else 1
 

@@ -1,17 +1,34 @@
-﻿(function () {
+(function () {
   "use strict";
   var API = "http://127.0.0.1:8765";
   if (window.__omeTvTracker) { console.log("[tracker] deja actif"); return; }
   window.__omeTvTracker = true;
 
   var seen = Object.create(null);
+  var plainSeen = Object.create(null);
+  var plainBusy = false;
   var pcCount = 0;
+
+  function relayed() {
+    try {
+      return document.documentElement.getAttribute("data-ometv-bridge") === "1";
+    } catch (e) { return false; }
+  }
 
   function post(path, body) {
     var msg = JSON.stringify({path: path, body: body});
     if (window.__omeTvTrackerSend) {
       try { window.__omeTvTrackerSend(msg); return; } catch (e) {}
     }
+    var bridged = relayed();
+    try {
+      window.dispatchEvent(new CustomEvent("__ometv_tracker__", {
+        detail: msg
+      }));
+    } catch (e) {}
+    // L'extension pose data-ometv-bridge sur <html> : le service worker relaie
+    // deja, et un fetch depuis la page serait bloque par LNA de toute facon.
+    if (bridged) return;
     try {
       fetch(API + path, {
         method: "POST",
@@ -20,15 +37,18 @@
         keepalive: true
       }).catch(function () {});
     } catch (e) {}
-    try {
-      window.dispatchEvent(new CustomEvent("__ometv_tracker__", {
-        detail: msg
-      }));
-    } catch (e) {}
   }
 
   function meta() {
-    return {ua: navigator.userAgent, href: location.href, ts: Date.now()};
+    // Un identifiant par onglet : c'est lui qui permet au serveur de savoir
+    // qu'une nouvelle session remplace l'ancienne quand le pair change.
+    var page = window.__omeTvPage;
+    if (!page) {
+      page = "pg" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+      window.__omeTvPage = page;
+    }
+    return {ua: navigator.userAgent, href: location.href, ts: Date.now(),
+            page: page};
   }
 
   function push(type, id, data) {
@@ -210,6 +230,47 @@
     }
   } catch (e) {}
 
+  // ---- etage applicatif : le JSON avant chiffrement ----------------------
+  // OmeTV encode le JSON puis le chiffre (CryptoJS AES). En enveloppant
+  // TextEncoder/TextDecoder on lit ce que le client construit et ce que le
+  // serveur renvoie, sans toucher a la cle de session.
+  function plain(dir, text) {
+    if (plainBusy) return;
+    if (typeof text !== "string" || text.length < 8) return;
+    if (text.length > 24000) text = text.slice(0, 24000);
+    var key = dir + "|" + text.length + "|" + text.slice(0, 48) + "|" + text.slice(-24);
+    if (plainSeen[key]) return;
+    plainSeen[key] = 1;
+    if (Object.keys(plainSeen).length > 3000) plainSeen = Object.create(null);
+    plainBusy = true;
+    try { post("/api/plain", {dir: dir, text: text}); } catch (e) {}
+    plainBusy = false;
+  }
+
+  try {
+    if (window.TextEncoder && !window.TextEncoder.__plainWrapped) {
+      var enc = window.TextEncoder.prototype.encode;
+      window.TextEncoder.prototype.encode = function (s) {
+        try { if (typeof s === "string") plain("out", s); } catch (e) {}
+        return enc.apply(this, arguments);
+      };
+      window.TextEncoder.__plainWrapped = true;
+    }
+  } catch (e) {}
+
+  try {
+    if (window.TextDecoder && !window.TextDecoder.__plainWrapped) {
+      var dec = window.TextDecoder.prototype.decode;
+      window.TextDecoder.prototype.decode = function () {
+        var out = dec.apply(this, arguments);
+        try { if (typeof out === "string") plain("in", out); } catch (e) {}
+        return out;
+      };
+      window.TextDecoder.__plainWrapped = true;
+    }
+  } catch (e) {}
+
   push("env", "env", {screen: [screen.width, screen.height], tz: Intl.DateTimeFormat().resolvedOptions().timeZone});
   console.log("[tracker] hook actif -> " + API);
 })();
+

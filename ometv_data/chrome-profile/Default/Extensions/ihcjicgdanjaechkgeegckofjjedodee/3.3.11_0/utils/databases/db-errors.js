@@ -1,1 +1,0 @@
-export class CorruptDbRecordError extends Error{constructor(r,e,t){super(`Corrupt stored record for ${r} (${e} bytes): ${t?.message??t}`),this.name="CorruptDbRecordError",this.dbName=r,this.byteLength=e,this.cause=t}}
