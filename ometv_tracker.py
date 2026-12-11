@@ -21,6 +21,7 @@ Build: pyinstaller --onefile --name OmeTvTracker ometv_tracker.py
 import argparse
 import base64
 import hashlib
+import http.client
 import http.server
 import ipaddress
 import json
@@ -29,6 +30,7 @@ import os
 import random
 import re
 import socket
+import socketserver
 import ssl
 import string
 import struct
@@ -5721,6 +5723,7 @@ MANIFEST = {
     "description": "Injection automatique du hook OmeTv Tracker sur ome.tv",
     "background": {"service_worker": "sw.js"},
     "permissions": ["alarms"],
+    "incognito": "spanning",
     "content_scripts": [
         {"matches": ["*://ome.tv/*", "*://*.ome.tv/*"],
          "js": ["bridge.js"], "run_at": "document_start", "all_frames": True},
@@ -5730,6 +5733,24 @@ MANIFEST = {
     ],
     "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
 }
+
+# Dossier livrable : celui qu'on glisse dans chrome://extensions.
+# extension/ reste l'exemplaire de travail, reecrit a chaque lancement.
+EXT_PACK = os.path.join(ROOT, "ometv-extension")
+EXT_README = """ometv-extension - a charger une fois dans Chrome
+--------------------------------------------------
+
+1. chrome://extensions
+2. active "Mode developpeur" (en haut a droite)
+3. "Charger l'extension non empaquetee" -> choisis CE dossier
+4. dans la fiche de l'extension : "Autoriser en navigation privee"
+   (obligatoire : sans ca, rien n'est injecte dans une fenetre privee)
+5. ouvre ome.tv : le hook tourne tout seul
+
+Le fichier sw.js contient l'adresse de l'outil (http://127.0.0.1:PORT).
+Si le port de l'outil change, relance l'outil -- il reecrit ce dossier.
+L'extension essaie toute seule les ports 8765 a 8781.
+"""
 
 BROWSER_CANDIDATES = [
     r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
@@ -5757,6 +5778,84 @@ def write_extension(api_port, target=None):
     return ext
 
 
+def write_extension_pack(api_port):
+    """Deux copies : extension/ (travail) et ometv-extension/ (a charger)."""
+    ext = write_extension(api_port)
+    pack = write_extension(api_port, EXT_PACK)
+    with open(os.path.join(pack, "LIRE-MOI.txt"), "w", encoding="utf-8") as fh:
+        fh.write(EXT_README)
+    return ext, pack
+
+
+def extension_id(path):
+    """ID d'une extension non empaquetee : SHA-256 du chemin, base a-p.
+
+    Sert de repli quand Chrome n'a pas encore enregistre le dossier : le
+    calcul est celui de Chrome (16 premiers octets, un caractere par
+    demi-octet, 'a' + valeur).
+    """
+    full = os.path.abspath(path)
+    if os.name == "nt":
+        full = full.replace("/", "\\")
+    digest = hashlib.sha256(full.encode("utf-8")).digest()[:16]
+    out = []
+    for byte in digest:
+        out.append(chr(ord("a") + (byte >> 4)))
+        out.append(chr(ord("a") + (byte & 0x0F)))
+    return "".join(out)
+
+
+def _chrome_roots():
+    if os.name != "nt":
+        return []
+    base = os.path.expandvars(r"%LocalAppData%\Google\Chrome\User Data")
+    roots = [base]
+    base2 = os.path.expandvars(r"%LocalAppData%\Chromium\User Data")
+    roots.append(base2)
+    return [r for r in roots if os.path.isdir(r)]
+
+
+def extension_state(path=EXT_PACK):
+    """ID reel + autorisation navigation privee, lus dans le profil Chrome.
+
+    Lecture seule : Preferences et Secure Preferences sont ouverts en
+    lecture, jamais reecrits (Chrome signe ce fichier, y toucher le casse).
+    """
+    wanted = os.path.abspath(path).replace("/", "\\").casefold()
+    state = {"path": os.path.abspath(path), "found": False, "id": extension_id(path),
+             "incognito": False, "profile": None, "name": None}
+    for root in _chrome_roots():
+        try:
+            entries = os.listdir(root)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry != "Default" and not entry.startswith("Profile"):
+                continue
+            for fname in ("Secure Preferences", "Preferences"):
+                file_path = os.path.join(root, entry, fname)
+                data = load_json(file_path, None)
+                if not isinstance(data, dict):
+                    continue
+                settings = ((data.get("extensions") or {}).get("settings") or {})
+                for ext_id, info in settings.items():
+                    if not isinstance(info, dict):
+                        continue
+                    where = str(info.get("path") or "")
+                    if not where or where.replace("/", "\\").casefold() != wanted:
+                        continue
+                    state.update({"found": True, "id": ext_id,
+                                  "incognito": bool(info.get("incognito")),
+                                  "profile": entry,
+                                  "name": (info.get("manifest") or {}).get("name")})
+                    return state
+    return state
+
+
+def extension_link(ext_id):
+    return "chrome://extensions/?id=" + ext_id
+
+
 def install_extension(api_port):
     """Ecrit l'extension, ouvre son dossier et la page chrome://extensions.
 
@@ -5764,35 +5863,42 @@ def install_extension(api_port):
     habituel suffit : plus de second profil, plus de port de debug, et la
     permission camera deja accordee a ome.tv reste valable.
     """
-    ext = write_extension(api_port)
+    ext, pack = write_extension_pack(api_port)
+    state = extension_state(pack)
     browser = find_browser()
     opened = {"folder": False, "extensions": False}
     try:
         if os.name == "nt":
-            os.startfile(ext)  # noqa: S606 - ouvre l'explorateur, rien d'autre
+            os.startfile(pack)  # noqa: S606 - ouvre l'explorateur, rien d'autre
             opened["folder"] = True
         else:
-            opened["folder"] = bool(subprocess.Popen(["xdg-open", ext]))
+            opened["folder"] = bool(subprocess.Popen(["xdg-open", pack]))
     except Exception:
         pass
     if browser:
         try:
-            subprocess.Popen([browser, "chrome://extensions/"], close_fds=True,
+            subprocess.Popen([browser, extension_link(state["id"])], close_fds=True,
                              creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
             opened["extensions"] = True
         except OSError:
             pass
+    steps = [
+        "chrome://extensions est ouvert sur la fiche de l'extension"
+        if opened["extensions"] else "ouvre chrome://extensions",
+        "active le mode developpeur (en haut a droite)",
+        "Charger l'extension non empaquetee",
+        "choisis le dossier : %s" % pack,
+        "fiche de l'extension -> Autoriser en navigation privee",
+        "recharge l'onglet ome.tv — l'extension injecte le hook toute seule",
+    ]
+    if state["found"] and state["incognito"]:
+        steps[-2] = "navigation privee : deja autorisee (profil %s)" % state["profile"]
     return {
-        "ok": True, "path": ext, "api": "http://127.0.0.1:%d" % api_port,
-        "opened": opened,
-        "steps": [
-            "chrome://extensions est ouvert" if opened["extensions"]
-            else "ouvre chrome://extensions",
-            "active le mode developpeur (en haut a droite)",
-            "Charger l'extension non empaquetee",
-            "choisis le dossier : %s" % ext,
-            "recharge l'onglet ome.tv — l'extension injecte le hook toute seule",
-        ],
+        "ok": True, "path": pack, "work": ext,
+        "api": "http://127.0.0.1:%d" % api_port,
+        "id": state["id"], "link": extension_link(state["id"]),
+        "incognito": state["incognito"], "profile": state["profile"],
+        "opened": opened, "steps": steps,
         "note": "le port change ? rien a faire : le service worker essaie 8765-8781 "
                 "et se verrouille sur celui qui repond.",
     }
@@ -5973,13 +6079,13 @@ class AutoInject:
             return []
 
     # -- browser ----------------------------------------------------------
-    def launch(self, url="https://ome.tv/", mode=None):
-        """Ouvre ome.tv dans le Chrome de l'utilisateur, profil par defaut.
+    def launch(self, url="https://ome.tv/", mode=None, incognito=True):
+        """Ouvre ome.tv dans le Chrome de l'utilisateur, fenetre privee.
 
-        Aucun drapeau : pas de --user-data-dir, pas de --remote-debugging-port,
-        pas de --use-fake-*. Le profil est celui qui tourne deja, donc la
-        permission camera est celle que Chrome a accordee a ome.tv — la camera
-        continue de fonctionner. La capture passe par l'extension, pas par CDP.
+        Aucun drapeau de profil : pas de --user-data-dir, pas de port de
+        debug. La fenetre privee partage le binaire et l'extension ; seule
+        la permission camera y est redemande (le magasin prive est vide au
+        depart), et l'extension doit y etre autorisee.
         """
         mode = mode or "own"
         browser = self.chrome_path or find_browser()
@@ -5987,32 +6093,17 @@ class AutoInject:
             with self.lock:
                 self.status["error"] = "aucun navigateur Chromium trouve"
             return {"ok": False, "error": "aucun navigateur Chromium trouve"}
-        extension = write_extension(self.api_port)
+        extension, pack = write_extension_pack(self.api_port)
 
+        args = browser_args(browser, url, mode=mode, incognito=incognito,
+                            extension=extension,
+                            debug_port=self.debug_port,
+                            running=browser_running(browser))
         if mode == "debug":
-            profile = os.path.join(ROOT, "chrome-profile")
-            os.makedirs(profile, exist_ok=True)
-            args = [browser,
-                    "--remote-debugging-port=%d" % self.debug_port,
-                    "--user-data-dir=" + profile,
-                    "--load-extension=" + extension,
-                    "--disable-features=DisableLoadExtensionCommandLineSwitch,"
-                    "Translate,OptimizationHints",
-                    "--no-first-run", "--no-default-browser-check",
-                    "--new-window", url]
             note = "profil dedie + CDP"
+        elif incognito:
+            note = "fenetre privee, extension reutilisee"
         else:
-            # Le Chrome habituel. Aucun --user-data-dir, aucun port de debug,
-            # aucun --disable-* : le profil, les permissions et la camera
-            # restent exactement ce que Chrome a deja accorde a ome.tv.
-            args = [browser]
-            if not browser_running(browser):
-                # Chrome pas encore lance : on tente le chargement direct de
-                # l'extension. S'il l'ignore, l'installation manuelle reste la
-                # voie sure — rien n'est casse, aucun drapeau de securite n'est
-                # touche.
-                args.append("--load-extension=" + extension)
-            args.append(url)
             note = "Chrome habituel, camera intacte"
 
         try:
@@ -6022,13 +6113,22 @@ class AutoInject:
             with self.lock:
                 self.status["error"] = "lancement: %s" % exc
             return {"ok": False, "error": str(exc)}
+        state = extension_state(pack)
         with self.lock:
             self.status["browser"] = browser
             self.status["mode"] = mode
+            self.status["incognito"] = bool(incognito)
             self.status["launch_attempts"] += 1
             self.status["last"] = "navigateur lance (%s)" % note
-        return {"ok": True, "browser": browser, "extension": extension, "mode": mode,
-                "note": note}
+        result = {"ok": True, "browser": browser, "extension": extension,
+                  "pack": pack, "mode": mode, "incognito": bool(incognito),
+                  "note": note}
+        if incognito and not state["incognito"]:
+            result["warning"] = ("extension pas encore autorisee en prive : "
+                                 + extension_link(state["id"])
+                                 + " -> Autoriser en navigation privee")
+            result["link"] = extension_link(state["id"])
+        return result
 
     # -- injection --------------------------------------------------------
     def inject(self, target):
@@ -6289,6 +6389,7 @@ details>*:not(summary){margin-top:5px}
   <span style="flex:1"></span>
   <button onclick="launchChrome()">Chrome</button>
   <button onclick="installExt()">extension</button>
+  <button onclick="hostToggle()">héberger</button>
   <button onclick="exportHtml()">Dossier</button>
   <label class="tag" style="cursor:pointer"><input type="checkbox" id="tech" onchange="document.body.classList.toggle('tech',this.checked)"> tech</label>
 </header>
@@ -6307,6 +6408,14 @@ details>*:not(summary){margin-top:5px}
         <button onclick="autoAction('stop')">stop</button>
       </div>
       <pre style="margin-top:5px">l'extension injecte le hook au document-start dans ton Chrome habituel. pas de profil dedie, pas de port de debug, pas de drapeau : la permission camera deja accordee a ome.tv reste valable. une installation, une fois.</pre>
+    </details>
+    <details><summary>hébergeur local</summary>
+      <div id="hoststat" class="mono">arrêté</div>
+      <div class="row" style="margin-top:5px">
+        <button onclick="hostToggle()">démarrer / arrêter</button>
+        <button onclick="copyPac()">copier le PAC</button>
+      </div>
+      <pre id="hostlog" class="mono" style="margin-top:5px"></pre>
     </details>
     <details class="techonly"><summary>signalisation</summary><div id="signals"><pre class="mono">capture en attente...</pre></div></details>
     <details class="techonly"><summary>hook / sdp</summary>
@@ -6351,6 +6460,25 @@ function checkEmail(){var e=document.getElementById("eml").value.trim();if(!e)re
 function enrich(){var ip=document.getElementById("ip").value.trim();if(!ip)return;
  document.getElementById("ipout").textContent="RDAP + BGP + multi-geo + ports ...";
  api("/api/enrich",{ip:ip,deep:true}).then(function(r){document.getElementById("ipout").textContent=JSON.stringify(r,null,1)})}
+
+var HOSTUP=false;
+function hostRender(r){
+  var box=document.getElementById("hoststat");
+  if(!box)return;
+  if(!r){box.textContent="-";return}
+  HOSTUP=!!r.up;
+  var parts=(r.services||[]).map(function(s){return s.name+" "+(s.up?s.port:"-")});
+  var cache=r.cache||{};
+  box.textContent=(r.up?"actif":"arrêté")+"  "+parts.join("  ")+
+    "  cache "+esc(cache.entries||0)+" / "+esc(cache.hits||0)+" hits";
+  var lg=document.getElementById("hostlog");
+  if(lg)lg.textContent=(r.log||[]).slice(-9).map(function(x){
+    return String(x.at||"").slice(11,19)+" "+x.text}).join("\n");
+}
+function hostTick(){fetch("/api/host").then(function(r){return r.json()}).then(hostRender).catch(function(){})}
+function hostToggle(){api("/api/host",{action:HOSTUP?"stop":"start"}).then(hostRender)}
+function copyPac(){fetch("/proxy.pac").then(function(r){return r.text()}).then(function(t){
+  navigator.clipboard.writeText(t);alert("PAC copié :\n\n"+t)})}
 
 function row(k,v){if(v===null||v===undefined||v===""||v==="None")return "";return '<div class="k">'+esc(k)+'</div><div>'+esc(v)+'</div>'}
 function mmss(s){s=String(s||"");return s.length>=19?s.slice(11,19):s}
@@ -6671,13 +6799,692 @@ function tickSig(){
   fetch("/api/signals").then(function(r){return r.json()}).then(function(s){renderSignals(s);_sigBusy=false}).catch(function(){_sigBusy=false});
 }
 function tick(){fetch("/api/state").then(function(r){return r.json()}).then(render).catch(function(){});tickSig()}
-tick();setInterval(tick,2500);
+tick();setInterval(tick,2500);hostTick();setInterval(hostTick,5000);
 </script></body></html>
 """
 
 # --------------------------------------------------------------------------- #
 #  HTTP
 # --------------------------------------------------------------------------- #
+
+
+# --------------------------------------------------------------------------- #
+#  HOST - le PC heberge ce dont l'outil a besoin
+#
+#  proxy HTTP/CONNECT + SOCKS5 : le navigateur ou les pivots passent par la
+#  machine, chaque hote touche est journalise, les GET http sont gardes sur
+#  disque et resservis quand le reseau tombe. STUN et DNS locaux pour que rien
+#  ne depende d'un service tiers : le PC est l'hebergeur.
+# --------------------------------------------------------------------------- #
+
+HOST_DEFAULT_PORTS = {"proxy": 8899, "socks": 8898, "stun": 3478, "dns": 5353}
+HOST_SERVICE_KIND = {"proxy": "HTTP/CONNECT", "socks": "SOCKS5",
+                     "stun": "STUN", "dns": "DNS"}
+DNS_LOCAL_NAMES = {"host.local": "127.0.0.1", "tracker.local": "127.0.0.1",
+                   "stun.local": "127.0.0.1", "proxy.local": "127.0.0.1"}
+PROXY_CACHE_MAX = 4_000_000
+PROXY_CACHE_TTL = 900
+HOST_SLOTS = 64
+
+
+class HostLog:
+    """Journal borne des services heberges, en memoire seulement."""
+
+    def __init__(self, limit=300):
+        self.lock = threading.Lock()
+        self.rows = []
+        self.limit = limit
+        self.counts = {}
+
+    def add(self, kind, text, **extra):
+        row = {"at": now_iso(), "kind": kind, "text": text}
+        row.update(extra)
+        with self.lock:
+            self.rows.append(row)
+            if len(self.rows) > self.limit:
+                self.rows = self.rows[-self.limit:]
+            self.counts[kind] = self.counts.get(kind, 0) + 1
+        return row
+
+    def tail(self, count=20):
+        with self.lock:
+            return list(self.rows[-count:])
+
+    def snapshot(self):
+        with self.lock:
+            return {"counts": dict(self.counts), "rows": list(self.rows[-40:])}
+
+
+class ProxyCache:
+    """Reponses http gardees sur disque : le PC sert quand le reseau tombe."""
+
+    def __init__(self):
+        self.dir = os.path.join(DIRS["cache"], "proxy")
+        os.makedirs(self.dir, exist_ok=True)
+        self.lock = threading.Lock()
+        self.hits = 0
+        self.misses = 0
+        self.stores = 0
+
+    def _path(self, url):
+        digest = hashlib.sha1(url.encode("utf-8")).hexdigest()
+        return os.path.join(self.dir, digest + ".json")
+
+    def get(self, url, ttl=PROXY_CACHE_TTL):
+        try:
+            with open(self._path(url), "r", encoding="utf-8") as fh:
+                entry = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        if entry.get("url") != url:
+            return None
+        if ttl and time.time() - float(entry.get("at") or 0) > ttl:
+            return None
+        try:
+            entry["body"] = base64.b64decode(entry.get("body") or "")
+        except (ValueError, TypeError):
+            return None
+        return entry
+
+    def put(self, url, status, ctype, body):
+        if len(body) > PROXY_CACHE_MAX:
+            return False
+        entry = {"url": url, "at": time.time(), "status": int(status),
+                 "ctype": ctype or "", "body": base64.b64encode(body).decode("ascii")}
+        try:
+            atomic_json(self._path(url), entry)
+        except OSError:
+            return False
+        with self.lock:
+            self.stores += 1
+        return True
+
+    def stats(self):
+        try:
+            entries = len([n for n in os.listdir(self.dir) if n.endswith(".json")])
+        except OSError:
+            entries = 0
+        return {"entries": entries, "hits": self.hits, "misses": self.misses,
+                "stores": self.stores, "dir": self.dir}
+
+
+def _tunnel(a, b):
+    """Deux sens, deux threads, fermeture propre des deux cotes."""
+
+    def copy(src, dst):
+        try:
+            while True:
+                chunk = src.recv(32768)
+                if not chunk:
+                    break
+                dst.sendall(chunk)
+        except OSError:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    other = threading.Thread(target=copy, args=(b, a), daemon=True)
+    other.start()
+    copy(a, b)
+    other.join(timeout=20)
+    for sock in (a, b):
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+class _HostTCPServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class _HostConnHandler(socketserver.BaseRequestHandler):
+    """Base commune : un plafond de connexions, jamais de thread sans fin."""
+
+    def handle(self):
+        if not HOST.slots.acquire(blocking=False):
+            try:
+                self.request.close()
+            except OSError:
+                pass
+            return
+        try:
+            self.serve()
+        except (OSError, ValueError):
+            pass
+        finally:
+            HOST.slots.release()
+
+
+class _ProxyHandler(_HostConnHandler):
+    def serve(self):
+        sock = self.request
+        sock.settimeout(20)
+        head = self._read_head(sock)
+        if not head:
+            return
+        try:
+            line, rest = head.split(b"\r\n", 1)
+            method, target, _version = line.decode("latin-1").split(" ", 2)
+        except ValueError:
+            return self._reply(sock, 400, b"requete illisible")
+        raw_headers, _, body = rest.partition(b"\r\n\r\n")
+        headers = {}
+        for raw in raw_headers.split(b"\r\n"):
+            if b":" in raw:
+                key, _, val = raw.partition(b":")
+                headers[key.decode("latin-1").strip().lower()] = val.decode("latin-1").strip()
+        try:
+            need = int(headers.get("content-length") or 0)
+        except ValueError:
+            need = 0
+        if need > PROXY_CACHE_MAX:
+            return self._reply(sock, 413, b"corps trop gros")
+        while need and len(body) < need:
+            chunk = sock.recv(min(65536, need - len(body)))
+            if not chunk:
+                break
+            body += chunk
+        if not need and headers.get("transfer-encoding"):
+            return self._reply(sock, 411, b"corps chunked non supporte")
+        if method.upper() == "CONNECT":
+            return self._connect(sock, target)
+        return self._forward(sock, method, target, headers, body)
+
+    @staticmethod
+    def _read_head(sock, cap=65536):
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = sock.recv(4096)
+            if not chunk:
+                return b""
+            data += chunk
+            if len(data) > cap:
+                return b""
+        return data
+
+    @staticmethod
+    def _reply(sock, code, body, extra=None):
+        head = "HTTP/1.1 %d %s\r\nContent-Length: %d\r\nConnection: close\r\n" % (
+            code, http.client.responses.get(code, "OK"), len(body))
+        for key, val in (extra or {}).items():
+            head += "%s: %s\r\n" % (key, val)
+        sock.sendall(head.encode("latin-1") + b"\r\n" + body)
+
+    def _connect(self, sock, target):
+        host, _, port = target.rpartition(":")
+        if not host or not port.isdigit():
+            return self._reply(sock, 400, b"cible illisible")
+        try:
+            upstream = socket.create_connection((host, int(port)), timeout=15)
+        except OSError as exc:
+            HOST.log.add("proxy", "CONNECT %s refuse : %s" % (target, exc))
+            return self._reply(sock, 502, b"amont refuse")
+        sock.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        HOST.log.add("proxy", "CONNECT %s" % target)
+        _tunnel(sock, upstream)
+
+    def _forward(self, sock, method, target, headers, body):
+        parts = urlsplit(target)
+        if not parts.scheme:
+            return self._reply(sock, 400, b"url absolue requise")
+        if parts.scheme != "http":
+            return self._reply(sock, 400, b"https passe par CONNECT")
+        host = parts.hostname
+        if not host:
+            return self._reply(sock, 400, b"hote absent")
+        port = parts.port or 80
+        path = (parts.path or "/") + (("?" + parts.query) if parts.query else "")
+
+        if method.upper() in ("GET", "HEAD"):
+            hit = HOST.cache.get(target)
+            if hit:
+                HOST.cache.hits += 1
+                HOST.log.add("proxy", "%s %s -> cache local, %d o"
+                             % (method.upper(), target, len(hit["body"])))
+                extra = {"X-Host-Cache": "hit",
+                         "X-Host-Age": str(int(time.time() - float(hit.get("at") or 0)))}
+                if hit.get("ctype"):
+                    extra["Content-Type"] = hit["ctype"]
+                return self._reply(sock, int(hit.get("status") or 200), hit["body"], extra)
+            HOST.cache.misses += 1
+
+        drop = ("proxy-connection", "connection", "keep-alive",
+                "proxy-authorization", "accept-encoding")
+        fwd = {k: v for k, v in headers.items() if k not in drop}
+        if body and "content-length" not in fwd:
+            fwd["content-length"] = str(len(body))
+        conn = http.client.HTTPConnection(host, port, timeout=20)
+        try:
+            conn.request(method.upper(), path, body=body or None, headers=fwd)
+            resp = conn.getresponse()
+            data = resp.read(PROXY_CACHE_MAX)
+            ctype = resp.getheader("Content-Type") or ""
+            status = resp.status
+        except (OSError, http.client.HTTPException) as exc:
+            HOST.log.add("proxy", "%s %s echec : %s" % (method.upper(), target, exc))
+            return self._reply(sock, 502, b"amont echec")
+        finally:
+            conn.close()
+
+        if (method.upper() == "GET" and status == 200
+                and any(kind in ctype for kind in ("json", "text", "javascript"))):
+            HOST.cache.put(target, status, ctype, data)
+        HOST.log.add("proxy", "%s %s -> %d, %d o"
+                     % (method.upper(), target, status, len(data)))
+        extra = {"X-Host-Cache": "miss"}
+        if ctype:
+            extra["Content-Type"] = ctype
+        return self._reply(sock, status, data, extra)
+
+
+class _SocksHandler(_HostConnHandler):
+    def serve(self):
+        sock = self.request
+        sock.settimeout(20)
+        head = self._recv(sock, 2)
+        if len(head) < 2 or head[0] != 5:
+            return
+        methods = self._recv(sock, head[1])
+        if len(methods) < head[1]:
+            return
+        sock.sendall(b"\x05\x00")
+        req = self._recv(sock, 4)
+        if len(req) < 4:
+            return
+        if req[1] != 1:
+            return sock.sendall(b"\x05\x07\x00\x01" + b"\x00" * 6)
+        atyp = req[3]
+        host = None
+        if atyp == 1:
+            host = socket.inet_ntoa(self._recv(sock, 4))
+        elif atyp == 3:
+            size = self._recv(sock, 1)
+            if not size:
+                return
+            host = self._recv(sock, size[0]).decode("latin-1", "replace")
+        elif atyp == 4:
+            host = socket.inet_ntop(socket.AF_INET6, self._recv(sock, 16))
+        raws = self._recv(sock, 2)
+        if not host or len(raws) < 2:
+            return
+        port = struct.unpack("!H", raws)[0]
+        try:
+            upstream = socket.create_connection((host, port), timeout=15)
+        except OSError as exc:
+            HOST.log.add("socks", "CONNECT %s:%d refuse : %s" % (host, port, exc))
+            return sock.sendall(b"\x05\x05\x00\x01" + b"\x00" * 6)
+        local = upstream.getsockname()
+        reply = (b"\x05\x00\x00\x01" + socket.inet_aton(local[0])
+                 + struct.pack("!H", local[1]))
+        sock.sendall(reply)
+        HOST.log.add("socks", "CONNECT %s:%d" % (host, port))
+        _tunnel(sock, upstream)
+
+    @staticmethod
+    def _recv(sock, count):
+        data = b""
+        while len(data) < count:
+            chunk = sock.recv(count - len(data))
+            if not chunk:
+                break
+            data += chunk
+        return data
+
+
+def stun_binding_response(packet, peer):
+    """Reponse STUN a une binding request, XOR-MAPPED-ADDRESS (RFC 5389)."""
+    if len(packet) < 20 or struct.unpack("!H", packet[:2])[0] != 0x0001:
+        return None
+    if packet[4:8] != b"\x21\x12\xa4\x42":
+        return None
+    try:
+        addr = ipaddress.ip_address(peer[0])
+    except ValueError:
+        return None
+    txid = packet[8:20]
+    cookie = b"\x21\x12\xa4\x42"
+    if addr.version == 4:
+        value = struct.pack("!BBH", 0, 1, peer[1] ^ 0x2112)
+        value += bytes(a ^ b for a, b in zip(addr.packed, cookie))
+        plain = struct.pack("!BBH", 0, 1, peer[1]) + addr.packed
+    else:
+        mask = cookie + txid
+        value = struct.pack("!BBH", 0, 2, peer[1] ^ 0x2112)
+        value += bytes(a ^ b for a, b in zip(addr.packed, mask))
+        plain = struct.pack("!BBH", 0, 2, peer[1]) + addr.packed
+    attrs = struct.pack("!HH", 0x0020, len(value)) + value
+    attrs += struct.pack("!HH", 0x0001, len(plain)) + plain
+    return struct.pack("!HH", 0x0101, len(attrs)) + cookie + txid + attrs
+
+
+def dns_question(packet):
+    """(qname, qtype, fin de la question) du premier enregistrement."""
+    if len(packet) < 12:
+        return None
+    offset = 12
+    labels = []
+    while offset < len(packet) and packet[offset] != 0:
+        size = packet[offset]
+        if size > 63 or offset + 1 + size > len(packet):
+            return None
+        labels.append(packet[offset + 1:offset + 1 + size].decode("latin-1", "replace"))
+        offset += 1 + size
+    long_end = offset + 1 + 4
+    if long_end > len(packet):
+        return None
+    qtype = struct.unpack("!H", packet[offset + 1:offset + 3])[0]
+    return (".".join(labels).lower(), qtype, long_end)
+
+
+def dns_local_answer(packet, qname, qtype, qend):
+    """Reponse A locale : host.local et compagnie pointent sur 127.0.0.1."""
+    ip = DNS_LOCAL_NAMES.get(qname)
+    if not ip or qtype != 1:
+        return None
+    header = (packet[:2] + struct.pack("!H", 0x8180)
+              + struct.pack("!HHHH", 1, 1, 0, 0))
+    answer = (b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4)
+              + socket.inet_aton(ip))
+    return header + packet[12:qend] + answer
+
+
+def dns_error(packet, qend, rcode=2):
+    """SERVFAIL quand aucun amont ne repond, sans laisser le client pendu."""
+    if not qend:
+        return None
+    header = (packet[:2] + struct.pack("!H", 0x8180 | (rcode & 0x0F))
+              + struct.pack("!HHHH", 1, 0, 0, 0))
+    return header + packet[12:qend]
+
+
+class _StunServer(threading.Thread):
+    def __init__(self, bind, port):
+        super().__init__(daemon=True)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind((bind, port))
+        self.sock.settimeout(1.0)
+        self.bind, self.port = self.sock.getsockname()[:2]
+        self.stop_event = threading.Event()
+
+    def run(self):
+        while not self.stop_event.is_set():
+            try:
+                packet, peer = self.sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            answer = stun_binding_response(packet, peer)
+            if answer:
+                try:
+                    self.sock.sendto(answer, peer)
+                    HOST.log.add("stun", "binding %s:%d" % (peer[0], peer[1]))
+                except OSError:
+                    pass
+
+    def stop(self):
+        self.stop_event.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class _DnsServer(threading.Thread):
+    def __init__(self, bind, port):
+        super().__init__(daemon=True)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind((bind, port))
+        self.sock.settimeout(1.0)
+        self.bind, self.port = self.sock.getsockname()[:2]
+        self.stop_event = threading.Event()
+        self.cache = {}
+        self.cache_lock = threading.Lock()
+
+    def run(self):
+        while not self.stop_event.is_set():
+            try:
+                packet, peer = self.sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                answer = self._handle(packet)
+            except Exception:
+                answer = None
+            if answer:
+                try:
+                    self.sock.sendto(answer, peer)
+                except OSError:
+                    pass
+
+    def _handle(self, packet):
+        parsed = dns_question(packet)
+        if not parsed:
+            return None
+        qname, qtype, qend = parsed
+        local = dns_local_answer(packet, qname, qtype, qend)
+        if local:
+            HOST.log.add("dns", "%s -> 127.0.0.1 (local)" % qname)
+            return local
+        key = (qname, qtype)
+        with self.cache_lock:
+            hit = self.cache.get(key)
+            if hit and time.time() - hit[0] < 60:
+                HOST.log.add("dns", "%s -> cache" % qname)
+                return hit[1]
+        for upstream in HOST.dns_upstreams():
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            probe.settimeout(1.5)
+            try:
+                probe.sendto(packet, (upstream, 53))
+                data, _peer = probe.recvfrom(4096)
+            except OSError:
+                continue
+            finally:
+                probe.close()
+            with self.cache_lock:
+                self.cache[key] = (time.time(), data)
+            HOST.log.add("dns", "%s -> %s" % (qname, upstream))
+            return data
+        HOST.log.add("dns", "%s -> aucun amont" % qname)
+        return dns_error(packet, qend)
+
+    def stop(self):
+        self.stop_event.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class HostStack:
+    """Le PC heberge : proxy HTTP/CONNECT, SOCKS5, STUN, DNS et cache disque."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.log = HostLog()
+        self.cache = ProxyCache()
+        self.slots = threading.BoundedSemaphore(HOST_SLOTS)
+        self.servers = {}
+        self.workers = {}
+        self.ports = dict(HOST_DEFAULT_PORTS)
+        self.bind = "127.0.0.1"
+        self.started_at = None
+
+    def running(self):
+        with self.lock:
+            return bool(self.servers)
+
+    def status(self):
+        with self.lock:
+            services = []
+            for name in ("proxy", "socks", "stun", "dns"):
+                entry = self.servers.get(name) or {}
+                services.append({
+                    "name": name,
+                    "kind": HOST_SERVICE_KIND[name],
+                    "up": bool(entry),
+                    "port": entry.get("port") or self.ports.get(name),
+                    "bind": self.bind,
+                })
+            return {
+                "up": bool(self.servers),
+                "bind": self.bind,
+                "started_at": self.started_at,
+                "services": services,
+                "cache": self.cache.stats(),
+                "counts": self.log.snapshot()["counts"],
+                "log": self.log.tail(20),
+                "pac": "/proxy.pac",
+                "note": ("le contenu est garde pour http GET ; https passe en tunnel, "
+                         "rien n'est dechiffre ni stocke"),
+            }
+
+    def start(self, ports=None, bind=None):
+        if self.running():
+            return self.status()
+        if ports:
+            self.ports.update({k: int(v) for k, v in ports.items()
+                               if k in HOST_DEFAULT_PORTS and v is not None})
+        if bind:
+            self.bind = bind
+        self.started_at = now_iso()
+
+        for name, handler in (("proxy", _ProxyHandler), ("socks", _SocksHandler)):
+            base = self.ports[name]
+            server, last = None, None
+            for attempt in range(10):
+                want = (base + attempt) if base else 0
+                try:
+                    server = _HostTCPServer((self.bind, want), handler)
+                    break
+                except OSError as exc:
+                    last = exc
+            if server is None:
+                self.log.add("host", "%s indisponible sur %s:%s : %s"
+                             % (name, self.bind, base, last))
+                continue
+            self.ports[name] = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            with self.lock:
+                self.servers[name] = {"port": server.server_address[1]}
+                self.workers[name] = (thread, server)
+            self.log.add("host", "%s ecoute sur %s:%d"
+                         % (name, self.bind, server.server_address[1]))
+
+        for name, worker in (("stun", _StunServer), ("dns", _DnsServer)):
+            base = self.ports[name]
+            thread, last = None, None
+            for attempt in range(10):
+                want = (base + attempt) if base else 0
+                try:
+                    thread = worker(self.bind, want)
+                    break
+                except OSError as exc:
+                    last = exc
+            if thread is None:
+                self.log.add("host", "%s indisponible sur %s:%s : %s"
+                             % (name, self.bind, base, last))
+                continue
+            self.ports[name] = thread.port
+            thread.start()
+            with self.lock:
+                self.servers[name] = {"port": thread.port}
+                self.workers[name] = (thread, None)
+            self.log.add("host", "%s ecoute sur %s:%d" % (name, self.bind, thread.port))
+
+        return self.status()
+
+    def stop(self):
+        with self.lock:
+            servers, workers = dict(self.servers), dict(self.workers)
+            self.servers, self.workers = {}, {}
+        for name, (_thread, server) in workers.items():
+            if server is not None:
+                try:
+                    server.shutdown()
+                    server.server_close()
+                except OSError:
+                    pass
+        for name in ("stun", "dns"):
+            entry = workers.get(name)
+            if entry:
+                worker = entry[0]
+                if hasattr(worker, "stop"):
+                    worker.stop()
+                worker.join(timeout=3)
+        self.log.add("host", "arret")
+        return self.status()
+
+    def dns_upstreams(self):
+        servers = []
+        if os.name == "nt":
+            try:
+                import winreg
+                key = winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters")
+                for value_name in ("NameServer", "DhcpNameServer"):
+                    try:
+                        value = str(winreg.QueryValueEx(key, value_name)[0])
+                    except OSError:
+                        continue
+                    for part in re.split(r"[,\s]+", value):
+                        if valid_ip(part) and part not in servers:
+                            servers.append(part)
+            except OSError:
+                pass
+        else:
+            try:
+                with open("/etc/resolv.conf", "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        fields = line.split()
+                        if len(fields) >= 2 and fields[0] == "nameserver":
+                            if valid_ip(fields[1]) and fields[1] not in servers:
+                                servers.append(fields[1])
+            except OSError:
+                pass
+        for fallback in ("1.1.1.1", "9.9.9.9"):
+            if fallback not in servers:
+                servers.append(fallback)
+        return servers[:3]
+
+    def proxy_port(self):
+        with self.lock:
+            entry = self.servers.get("proxy") or {}
+            return entry.get("port") or self.ports["proxy"]
+
+    def pac(self):
+        port = self.proxy_port()
+        return ("function FindProxyForURL(url, host) {\n"
+                "  if (isPlainHostName(host) || host == \"127.0.0.1\" || host == \"localhost\")\n"
+                "    return \"DIRECT\";\n"
+                "  return \"PROXY 127.0.0.1:%d; DIRECT\";\n"
+                "}\n" % port)
+
+
+HOST = HostStack()
+
+
+def parse_host_ports(spec):
+    """'proxy,socks,stun,dns' -> dict ; 0 laisse l'OS choisir."""
+    order = ("proxy", "socks", "stun", "dns")
+    out = {}
+    parts = [p.strip() for p in str(spec or "").split(",") if p.strip()]
+    for name, value in zip(order, parts):
+        try:
+            out[name] = int(value)
+        except ValueError:
+            continue
+    return out
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -6782,6 +7589,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._send(404, {"error": "introuvable"})
         if route == "/health":
             return self._send(200, {"ok": True, "version": VERSION})
+        if route == "/api/host":
+            return self._send(200, HOST.status())
+        if route == "/proxy.pac":
+            return self._send(200, HOST.pac(),
+                              "application/x-ns-proxy-autoconfig")
         return self._send(404, {"error": "route inconnue"})
 
     def do_POST(self):
@@ -6937,6 +7749,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             SIGNALS.reset()
             return self._send(200, {"ok": True})
 
+        if route == "/api/host":
+            action = str(payload.get("action") or "status")
+            ports = payload.get("ports") or None
+            bind = payload.get("bind") or None
+            if action == "start":
+                return self._send(200, HOST.start(ports, bind))
+            if action == "stop":
+                return self._send(200, HOST.stop())
+            if action == "restart":
+                HOST.stop()
+                return self._send(200, HOST.start(ports, bind))
+            return self._send(200, HOST.status())
+
         return self._send(404, {"error": "route inconnue"})
 
 
@@ -6956,7 +7781,10 @@ def serve(port, open_browser=True, auto=True):
     AUTO.set_port(real)
     ext = write_extension(real)
     print(BANNER % {"url": url, "root": ROOT, "ext": ext,
-                    "auto": "ON (extension, Chrome par defaut)" if auto else "OFF"})
+                    "auto": "ON (extension, Chrome par defaut)" if auto else "OFF",
+                    "host": ", ".join("%s:%d" % (s["name"], s["port"])
+                                      for s in HOST.status()["services"] if s["up"])
+                    or "off (--host)"})
     threading.Thread(target=GEO.discover_self_ip, daemon=True).start()
     if auto:
         AUTO.start()
@@ -6982,6 +7810,7 @@ BANNER = r"""
   Hook      : %(url)s/hook.js
   Extension : %(ext)s
   Auto      : %(auto)s
+  Hebergeur : %(host)s
   ------------------------------------------------
   ton Chrome, ton profil, ta camera. l'extension fait le reste.
   premier lancement : bouton "Extension" dans l'UI, une fois.
@@ -7400,6 +8229,138 @@ def selftest():
           % ("ok" if dev_ok else "ECHEC"))
     ok &= bool(dev_ok)
 
+    # [29] hebergeur local : proxy + cache disque, SOCKS5, STUN, DNS
+    class _Stub(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'{"ok": true, "upstream": "stub"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            size = int(self.headers.get("Content-Length") or 0)
+            payload = self.rfile.read(size) if size else b""
+            body = b'{"posted": %d}' % len(payload)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Stub)
+    upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    upstream_thread.start()
+    upstream_port = upstream.server_address[1]
+    target = "http://127.0.0.1:%d/stub.json?t=%d" % (upstream_port, int(time.time()))
+
+    def proxy_get(url):
+        sock = socket.create_connection(("127.0.0.1", host_ports["proxy"]), timeout=5)
+        sock.sendall(("GET %s HTTP/1.1\r\nHost: stub\r\nConnection: close\r\n\r\n"
+                      % url).encode())
+        blob = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            blob += chunk
+        sock.close()
+        head, _, body = blob.partition(b"\r\n\r\n")
+        return head.decode("latin-1", "replace"), body
+
+    def proxy_post(url, payload):
+        sock = socket.create_connection(("127.0.0.1", host_ports["proxy"]), timeout=5)
+        request = ("POST %s HTTP/1.1\r\nHost: stub\r\nContent-Length: %d\r\n"
+                   "Connection: close\r\n\r\n" % (url, len(payload)))
+        sock.sendall(request.encode() + payload)
+        blob = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            blob += chunk
+        sock.close()
+        head, _, body = blob.partition(b"\r\n\r\n")
+        return head.decode("latin-1", "replace"), body
+
+    def socks_get(host, port, path):
+        sock = socket.create_connection(("127.0.0.1", host_ports["socks"]), timeout=5)
+        sock.sendall(b"\x05\x01\x00")
+        greet = sock.recv(2)
+        sock.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(host)
+                     + struct.pack("!H", port))
+        reply = sock.recv(10)
+        sock.sendall(("GET %s HTTP/1.1\r\nHost: stub\r\nConnection: close\r\n\r\n"
+                      % path).encode())
+        blob = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            blob += chunk
+        sock.close()
+        return greet, reply, blob
+
+    host_state = HOST.start({"proxy": 0, "socks": 0, "stun": 0, "dns": 0})
+    host_ports = {s["name"]: s["port"] for s in host_state["services"]}
+    miss_ok = hit_ok = socks_ok = stun_ok = dns_ok = post_ok = False
+    try:
+        head, body = proxy_get(target)
+        miss_ok = ("x-host-cache: miss" in head.lower() and b'"stub"' in body)
+
+        head, body = proxy_post("http://127.0.0.1:%d/post" % upstream_port, b"hello")
+        post_ok = (" 200 " in head and b'"posted": 5' in body)
+
+        greet, reply, blob = socks_get("127.0.0.1", upstream_port,
+                                       "/stub.json?t=socks")
+        socks_ok = greet == b"\x05\x00" and reply[:2] == b"\x05\x00" and b'"stub"' in blob
+
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.settimeout(3)
+        txid = b"selftest-123"
+        udp.sendto(struct.pack("!HH", 0x0001, 0) + b"\x21\x12\xa4\x42" + txid,
+                   ("127.0.0.1", host_ports["stun"]))
+        resp, _peer = udp.recvfrom(2048)
+        udp.close()
+        stun_ok = (struct.unpack("!H", resp[:2])[0] == 0x0101
+                   and resp[8:20] == txid
+                   and b"\x00\x20\x00\x08" in resp[20:])
+
+        query = b"".join(bytes([len(p)]) + p.encode()
+                         for p in "host.local".split(".")) + b"\x00"
+        query += struct.pack("!HH", 1, 1)
+        packet = struct.pack("!HHHHHH", 0x4242, 0x0100, 1, 0, 0, 0) + query
+        dnss = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        dnss.settimeout(3)
+        dnss.sendto(packet, ("127.0.0.1", host_ports["dns"]))
+        answer, _peer = dnss.recvfrom(2048)
+        dnss.close()
+        dns_ok = (struct.unpack("!H", answer[6:8])[0] == 1
+                  and b"\x7f\x00\x00\x01" in answer)
+
+        upstream.shutdown()
+        upstream.server_close()
+        head, body = proxy_get(target)
+        hit_ok = ("x-host-cache: hit" in head.lower() and b'"stub"' in body)
+    finally:
+        HOST.stop()
+        try:
+            upstream.server_close()
+        except OSError:
+            pass
+
+    host_ok = (bool(host_ports.get("proxy")) and bool(host_ports.get("socks"))
+               and bool(host_ports.get("stun")) and bool(host_ports.get("dns"))
+               and miss_ok and hit_ok and socks_ok and stun_ok and dns_ok
+               and post_ok and not HOST.status()["up"])
+    print("[29] hebergeur local (proxy/SOCKS/STUN/DNS + cache) -> %s"
+          % ("ok" if host_ok else "ECHEC"))
+    ok &= bool(host_ok)
+
     print("\n%s" % ("SELFTEST OK" if ok else "SELFTEST ECHEC"))
     return 0 if ok else 1
 
@@ -7417,6 +8378,12 @@ def main(argv=None):
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--no-auto", action="store_true",
                         help="desactive l'injection automatique (extension + CDP)")
+    parser.add_argument("--host", action="store_true",
+                        help="heberge proxy HTTP, SOCKS5, STUN et DNS sur ce PC")
+    parser.add_argument("--host-bind", default="127.0.0.1", metavar="ADDR",
+                        help="interface des services heberges (0.0.0.0 pour le LAN)")
+    parser.add_argument("--host-ports", default="8899,8898,3478,5353", metavar="CSV",
+                        help="ports proxy,socks,stun,dns (0 = automatique)")
     parser.add_argument("--browser", metavar="EXE",
                         help="chemin explicite de chrome.exe / msedge.exe")
     parser.add_argument("--debug-port", type=int, default=9222)
@@ -7512,6 +8479,15 @@ def main(argv=None):
     if args.export_json:
         print(STORE.report_json())
         return 0
+
+    if args.host:
+        state = HOST.start(parse_host_ports(args.host_ports), args.host_bind)
+        up = [s for s in state["services"] if s["up"]]
+        print("[=] hebergeur local : %s"
+              % (", ".join("%s:%d" % (s["name"], s["port"]) for s in up) or "aucun service"))
+        for row in state["log"]:
+            if row.get("kind") == "host":
+                print("    " + row["text"])
 
     return serve(args.port, not args.no_browser, not args.no_auto)
 

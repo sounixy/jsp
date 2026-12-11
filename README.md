@@ -19,6 +19,7 @@ Données écrites à côté de l'exe, dans `ometv_data\`.
 | Suivi de skip | nouveau PC ou nouvelle empreinte DTLS = nouveau pair ; l'ancien est fermé, sa fiche archivée, ses recherches annulées |
 | Accès réseau du pair | LAN, cellulaire (4G/5G, CGNAT), VPN/proxy, datacenter, chemin TURN — avec les preuves |
 | Appareil & box | IP LAN, passerelle probable, IP publique, marque de box déduite, opérateur, nom d'annuaire — email marqué non transmis |
+| Hébergeur local | `--host` : proxy HTTP/CONNECT + cache disque, SOCKS5, STUN, DNS — l'outil ne dépend plus d'un service tiers |
 | Capture réseau CDP | WebSocket, frames et requêtes — seulement si un port de debug existe (mode `--profile-debug`) |
 | **Capture en clair** | enveloppe `TextEncoder`/`TextDecoder` : le JSON du client avant chiffrement, sans toucher à la clé |
 | Extraction ICE | IP publique du pair (srflx), IP LAN si exposée, mDNS `.local`, relais TURN |
@@ -130,7 +131,10 @@ OmeTvTracker.exe --export-html       # rapport HTML autonome, images inline
 OmeTvTracker.exe --export-json       # tout le store + signalisation + geocache
 OmeTvTracker.exe --ip 1.2.3.4 --deep # RDAP + BGP + multi-geo + ports
 OmeTvTracker.exe --purge             # vide le store
-OmeTvTracker.exe --selftest          # 28 vérifications, sans réseau obligatoire
+OmeTvTracker.exe --host              # heberge proxy, SOCKS5, STUN et DNS sur ce PC
+OmeTvTracker.exe --host --host-bind 0.0.0.0    # services joignables depuis le LAN
+OmeTvTracker.exe --host --host-ports 0,0,0,0   # ports choisis par l'OS
+OmeTvTracker.exe --selftest          # 29 vérifications, sans réseau obligatoire
 ```
 
 ---
@@ -375,6 +379,40 @@ Et avec un FAI français reconnu : `192.168.1.24 - Livebox (Orange) - 90.x.x.x`,
 
 **Pourquoi l'email et le nom ne sortent pas de la connexion** : OmeTV transmet un `UserId`, un genre, un pays, un âge déclaré, parfois un pseudo. Le profil d'annuaire associé contient prénom, âge, ville, avatar — jamais d'adresse mail. Tout le reste demande un pivot externe (nom → Gravatar/SMTP, pseudo → plateformes), et c'est déjà dans l'outil, mais ce n'est plus « juste la connexion ».
 
+### 6septies. Le PC devient l'hébergeur : proxy, SOCKS5, STUN, DNS
+
+Quand quelque chose doit être servi, le PC le sert. `--host` démarre quatre services locaux et un cache disque, sans dépendre d'un tiers :
+
+| Service | Défaut | Rôle | Preuve dans l'outil |
+|---|---|---|---|
+| Proxy HTTP/CONNECT | `8899` | le navigateur ou les pivots sortent par la machine ; chaque hôte est journalisé ; les GET `http` sont gardés et resservis | `--selftest` [29] : miss, coupure de l'amont, hit depuis le cache |
+| SOCKS5 | `8898` | même rôle pour les clients qui ne parlent pas HTTP | [29] : poignée de main, CONNECT, réponse traversée |
+| STUN | `3478` | répond aux binding requests (XOR-MAPPED-ADDRESS, RFC 5389) | [29] : tid renvoyé, attribut `0x0020` présent |
+| DNS | `5353` | relaie et journalise les résolutions ; répond en local pour `host.local`, `tracker.local`, `stun.local`, `proxy.local` | [29] : A `127.0.0.1`, ANCOUNT=1 |
+
+```bat
+OmeTvTracker.exe --host                 :: 127.0.0.1, ports par défaut
+OmeTvTracker.exe --host --host-bind 0.0.0.0   :: accessible depuis le LAN
+OmeTvTracker.exe --host --host-ports 0,0,0,0  :: ports choisis par l'OS
+OmeTvTracker.exe --host --host-ports 8899,8898,3478,5353
+```
+
+**Le cache est la partie qui compte.** Une réponse `http://` en 200, JSON/texte/JS, ≤ 4 Mo, est écrite dans `ometv_data\cache\proxy\` (15 min de fraîcheur). Si l'amont tombe, la même URL ressort du disque avec `X-Host-Cache: hit` et son âge en secondes. Testé en coupant le serveur d'origine : la deuxième requête rend le corps exact, sans réseau.
+
+**https n'est pas mis en cache** : le proxy ouvre le tunnel `CONNECT` et le laisse chiffré. Il journalise l'hôte et le volume, jamais le contenu. C'est écrit dans le statut, pas caché dans une note.
+
+**DNS** : les résolveurs système sont lus dans le registre (`NameServer`, `DhcpNameServer`), avec `1.1.1.1` / `9.9.9.9` en secours ; réponses gardées 60 s ; un amont mort donne un `SERVFAIL` immédiat au lieu d'un client pendu. Les noms locaux évitent d'écrire `127.0.0.1` dans un PAC ou une config STUN.
+
+**Dans l'UI**, bouton `héberger` et panneau `HÉBERGEUR LOCAL` : état des quatre services, port réel, entrées de cache, hits, et les dernières lignes du journal. `GET /api/host` renvoie la même chose en JSON, `POST {"action":"start"|"stop"|"restart"}` pilote la pile, `GET /proxy.pac` sert le PAC prêt pour Chrome.
+
+```
+actif  proxy 22075  socks 22076  stun 52525  dns 52526  cache 3 / 1 hits
+21:24:27 proxy GET http://127.0.0.1:22075/stub.json -> 200, 36 o
+21:24:27 dns host.local -> 127.0.0.1 (local)
+```
+
+Limites assumées : pas d'authentification sur le proxy (d'où le bind `127.0.0.1` par défaut) ; un port < 1024 demande les droits administrateur, les défauts sont choisis au-dessus ; le cache ne couvre que `http` en GET.
+
 ---
 
 ## 7. Forensique des frames — le visage, mesuré
@@ -500,9 +538,9 @@ python -m pip install pyinstaller
 python -m PyInstaller --onefile --clean --noconfirm --optimize 2 ometv_tracker.py
 ```
 
-Résultat : `dist\OmeTvTracker.exe`, **9 392 030 octets** au dernier build (le chiffre varie de quelques centaines d'octets d'une compilation à l'autre), un seul fichier, stdlib uniquement.
+Résultat : `dist\OmeTvTracker.exe`, **9 448 313 octets** au dernier build (le chiffre varie de quelques centaines d'octets d'une compilation à l'autre), un seul fichier, stdlib uniquement.
 
-### 13bis. Où partent les 9,39 Mo — et ce qui reste à couper
+### 13bis. Où partent les 9,45 Mo — et ce qui reste à couper
 
 | Poste | Octets | Compressible ? |
 |---|---|---|
@@ -511,7 +549,7 @@ Résultat : `dist\OmeTvTracker.exe`, **9 392 030 octets** au dernier build (le c
 | `libssl-3.dll` + `_ssl.pyd` | 561 340 | non |
 | `PYZ.pyz` (stdlib compilée) | 1 417 413 | oui, par exclusion — déjà fait |
 | `base_library.zip` | 377 709 | oui, partiellement |
-| code de l'outil | 404 200 | non |
+| code de l'outil | 425 000 | non |
 | divers `.pyd` + CRT | ~600 000 | marginal |
 
 Les trois premiers postes font **5,7 Mo** et ne se touchent pas. Le reste a été réduit de 678 Ko en excluant les modules inutilisés et en désactivant les docstrings (`--optimize 2`). Descendre plus bas demande UPX — qui casse régulièrement les DLL CPython et fait gagner ~30 % sur un binaire qui doit rester stable. Pas fait.
@@ -519,7 +557,7 @@ Les trois premiers postes font **5,7 Mo** et ne se touchent pas. Le reste a ét�
 Vérification après build :
 
 ```
-dist\OmeTvTracker.exe --selftest      -> 28/28, SELFTEST OK
+dist\OmeTvTracker.exe --selftest      -> 29/29, SELFTEST OK
 ```
 
 
